@@ -151,6 +151,20 @@ impl PolicyEngine {
         // 1. DANE takes precedence over MTA-STS (RFC 8461 §2 / RFC 7672 §2.1.1).
         let tlsa_res = resolver.lookup_tlsa_validated(mx_host, port).await?;
         match tlsa_res.status {
+            DnssecStatus::Bogus
+                if tlsa_res.records.is_empty() && self.default_level.consults_policy() =>
+            {
+                // Bogus with no TLSA records under an opportunistic
+                // default: nothing was published to enforce, so fall
+                // through to MTA-STS / opportunistic May instead of
+                // deferring mail to domains without DANE. Bogus with
+                // actual records (below) still fails closed.
+                tracing::warn!(
+                    domain = %domain_lc,
+                    mx_host,
+                    "TLSA DNSSEC Bogus with no records; treating as no DANE under opportunistic policy"
+                );
+            }
             DnssecStatus::Bogus => {
                 return Err(TlsError::PolicyViolation {
                     domain: domain_lc,
