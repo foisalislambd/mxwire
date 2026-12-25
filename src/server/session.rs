@@ -25,7 +25,7 @@ use crate::server::{
     Authenticator, BareNewlinePolicy, ConnectionGuard, ConnectionRejectReason, EnvelopeContext,
     GreylistVerdict, Greylister, ListenerMode, MailSink, RecipientValidator, RecipientVerdict,
     ServerConfig, ServerMetrics, SlidingWindowRateLimiter, SpamFilterHook, SpamVerdict,
-    TrustedProxy,
+    TrustedNetwork, TrustedProxy,
 };
 
 const SMUGGLING_REJECT_MSG: &str = "Bare LF/CR not allowed (SMTP smuggling protection)";
@@ -52,7 +52,19 @@ pub struct SessionDeps {
     pub dkim_signer: Arc<RwLock<Option<Arc<DkimSigner>>>>,
     pub proxy_protocol: bool,
     pub trusted_proxies: Vec<TrustedProxy>,
+    pub trusted_relay_networks: Vec<TrustedNetwork>,
     pub sink: Arc<dyn MailSink>,
+}
+
+/// Synthetic auth identity for trusted-relay peers (Sieve-generated
+/// mail from dovecrate): relay-authorized and DKIM-signed like an
+/// authenticated submission, without a mailbox login.
+pub(crate) const TRUSTED_RELAY_USER: &str = "trusted-relay";
+
+fn is_trusted_relay(deps: &SessionDeps, peer_ip: IpAddr) -> bool {
+    deps.trusted_relay_networks
+        .iter()
+        .any(|n| n.contains(peer_ip))
 }
 
 struct ActiveConnMetricGuard {
@@ -525,7 +537,9 @@ where
                             }
                         }
                     }
-                } else if deps.reject_unauthenticated_local_sender {
+                } else if deps.reject_unauthenticated_local_sender
+                    && !is_trusted_relay(deps, peer_ip)
+                {
                     let domain = sender_lc.rsplit_once('@').map(|(_, d)| d.to_string());
                     let is_local = domain.is_some_and(|d| {
                         deps.local_domains.read().is_ok_and(|set| set.contains(&d))
@@ -565,7 +579,12 @@ where
                     client_ip: peer_ip,
                     helo_domain: sm.client_domain().map(ToString::to_string),
                     tls_active: sm.tls_active(),
-                    auth_user: sm.authenticated_user().map(ToString::to_string),
+                    auth_user: sm
+                        .authenticated_user()
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            is_trusted_relay(deps, peer_ip).then(|| TRUSTED_RELAY_USER.to_string())
+                        }),
                     reverse_path: tx
                         .reverse_path
                         .as_mailbox()
@@ -580,7 +599,7 @@ where
                 {
                     Ok(RecipientVerdict::Accept(targets)) => {
                         // Triplet greylisting for unauthenticated inbound MX traffic
-                        if sm.authenticated_user().is_none() {
+                        if sm.authenticated_user().is_none() && !is_trusted_relay(deps, peer_ip) {
                             if let Some(gl) = &deps.greylister {
                                 if let GreylistVerdict::Defer(reason) =
                                     gl.check(peer_ip, &ctx.reverse_path, &rcpt_str).await
@@ -1291,20 +1310,23 @@ async fn deliver_received_message<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let trusted_relay = is_trusted_relay(deps, peer_ip);
     // Check sliding-window rate limiter (per-IP & per-user)
     if let Some(limiter) = &deps.rate_limiter {
-        if let Err(reason) = limiter
-            .check_and_record(peer_ip, sm.authenticated_user())
-            .await
-        {
-            deps.metrics.inc_messages_deferred();
-            resolved_recipients.clear();
-            return write_reply(
-                reader.get_mut(),
-                &SmtpReply::temp_fail(EnhancedStatusCode(4, 7, 1), reason),
-                cmd_timeout,
-            )
-            .await;
+        if !trusted_relay {
+            if let Err(reason) = limiter
+                .check_and_record(peer_ip, sm.authenticated_user())
+                .await
+            {
+                deps.metrics.inc_messages_deferred();
+                resolved_recipients.clear();
+                return write_reply(
+                    reader.get_mut(),
+                    &SmtpReply::temp_fail(EnhancedStatusCode(4, 7, 1), reason),
+                    cmd_timeout,
+                )
+                .await;
+            }
         }
     }
 
@@ -1327,7 +1349,10 @@ where
         client_ip: peer_ip,
         helo_domain: sm.client_domain().map(ToString::to_string),
         tls_active: sm.tls_active(),
-        auth_user: sm.authenticated_user().map(ToString::to_string),
+        auth_user: sm
+            .authenticated_user()
+            .map(ToString::to_string)
+            .or_else(|| trusted_relay.then(|| TRUSTED_RELAY_USER.to_string())),
         reverse_path: tx
             .reverse_path
             .as_mailbox()
@@ -1336,7 +1361,14 @@ where
         forward_paths,
     };
 
-    match deps.spam_filter.inspect(&ctx, &body).await {
+    // Trusted-relay mail (Sieve vacation/redirect) was already
+    // scanned on inbound; rescanning could quarantine the forward.
+    let spam_verdict = if trusted_relay {
+        Ok(SpamVerdict::Accept)
+    } else {
+        deps.spam_filter.inspect(&ctx, &body).await
+    };
+    match spam_verdict {
         Ok(SpamVerdict::Accept) => {}
         Ok(SpamVerdict::AddHeader { name, value }) => {
             body = prepend_headers(&[(name, value)], body);

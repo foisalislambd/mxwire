@@ -75,7 +75,7 @@ All configuration is one TOML file, passed with `--config`. Start from [`mxwire.
 
 | Section | What it controls |
 | :--- | :--- |
-| `[server]` | `hostname`, message/recipient/connection limits, timeouts, sender-login enforcement, `trusted_proxies` for PROXY protocol |
+| `[server]` | `hostname`, message/recipient/connection limits, timeouts, sender-login enforcement, `trusted_proxies` for PROXY protocol, `trusted_relay_networks` (mynetworks) |
 | `[tls]` | `cert_path` / `key_path` PEM files for STARTTLS and implicit TLS |
 | `[[listeners]]` | One entry per socket: `bind`, `mode` (`start_tls` / `implicit_tls`), `require_auth`, `require_tls_for_auth`, optional `proxy_protocol` |
 | `[queue]` | `data_dir`, poll interval, delivery concurrency, retry backoff (`initial_retry_secs`, `max_retry_secs`, `backoff_multiplier`, `max_age_secs`, `max_attempts`) |
@@ -171,7 +171,7 @@ mxwire test-mta-sts --domain example.com
 - `#![forbid(unsafe_code)]`; runs as an unprivileged user in Docker.
 - AUTH only over TLS by default; sender-login match prevents spoofing other local users.
 - MTA-STS + DANE verification on outbound delivery; DKIM signing of submission.
-- Rate limits and connection caps per IP/user; PROXY headers only accepted from `trusted_proxies`.
+- Rate limits and connection caps per IP/user; PROXY headers only accepted from `trusted_proxies`. Peers in `trusted_relay_networks` (Postfix `mynetworks`, internal networks only) may relay without AUTH — this is how dovecrate submits Sieve vacation replies and forwarding redirects; their local senders are DKIM-signed like authenticated submission.
 - Keep port 8081 and the config file (database URL, relay passwords, DKIM key) private; config `0600`.
 
 ## Documentation

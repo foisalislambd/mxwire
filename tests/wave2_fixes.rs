@@ -16,7 +16,7 @@ use mxwire::queue::{FsQueueStore, QueueStore};
 use mxwire::server::{
     AuthBackendAdapter, EnvelopeContext, ListenerConfig, ListenerMode, MxShieldHttpFilter,
     QueueMailSink, RouteResolution, ServerConfig, SmtpServer, SpamFilterHook, SpamVerdict,
-    TrustedProxy, VirtualRouter,
+    TrustedNetwork, TrustedProxy, VirtualRouter,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -375,4 +375,54 @@ fn trusted_proxy_cidr_matching() {
     assert!(p.contains("172.19.0.1".parse().unwrap()));
     assert!(!p.contains("203.0.113.9".parse().unwrap()));
     assert!(TrustedProxy::parse("bogus").is_err());
+}
+
+#[tokio::test]
+async fn trusted_relay_network_relays_sieve_mail_without_auth() {
+    // dovecrate submits vacation replies / redirects from the Docker
+    // internal network: local MAIL FROM + external RCPT, no AUTH.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsQueueStore::open(dir.path()).await.unwrap());
+    let sink = Arc::new(QueueMailSink::new(Arc::clone(&store)));
+    let router = Arc::new(VirtualRouter::new(true));
+    router.add_mailbox("alice@example.com").await;
+    let server = Arc::new(
+        SmtpServer::new(ServerConfig::default(), sink)
+            .with_recipient_validator(router)
+            .with_local_domains(["example.com"])
+            .with_reject_unauthenticated_local_sender(true)
+            .with_trusted_relay_networks(vec![TrustedNetwork::parse("127.0.0.0/8").unwrap()]),
+    );
+    let (listener, addr) = SmtpServer::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let (tx, rx) = watch::channel(false);
+    let srv = tokio::spawn(Arc::clone(&server).serve(listener, plain_listener(addr, false), rx));
+
+    let mut r = BufReader::new(TcpStream::connect(addr).await.unwrap());
+    assert!(read_reply(&mut r).await.starts_with("220"));
+    assert!(cmd(&mut r, "EHLO mail.example.com")
+        .await
+        .starts_with("250"));
+    // Vacation reply: local sender, external recipient.
+    assert!(cmd(&mut r, "MAIL FROM:<alice@example.com>")
+        .await
+        .starts_with("250"));
+    assert!(cmd(&mut r, "RCPT TO:<bob@remote.test>")
+        .await
+        .starts_with("250"));
+    assert!(cmd(&mut r, "DATA").await.starts_with("354"));
+    r.get_mut()
+        .write_all(b"From: alice@example.com\r\nTo: bob@remote.test\r\nSubject: Away\r\nAuto-Submitted: auto-replied\r\n\r\nback soon\r\n.\r\n")
+        .await
+        .unwrap();
+    assert!(read_reply(&mut r).await.starts_with("250"));
+    let _ = cmd(&mut r, "QUIT").await;
+
+    let queued = store.list().await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].auth_user.as_deref(), Some("trusted-relay"));
+
+    let _ = tx.send(true);
+    let _ = srv.await;
 }

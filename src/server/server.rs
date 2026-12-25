@@ -19,7 +19,7 @@ use crate::server::{
     AcceptAllRecipientValidator, Authenticator, BareNewlinePolicy, ConnectionGuard,
     ConnectionGuardConfig, Greylister, ListenerConfig, ListenerMode, MailSink, NoopSpamFilter,
     RecipientValidator, RejectAllAuthenticator, ServerConfig, ServerError, ServerMetrics,
-    SlidingWindowRateLimiter, SpamFilterHook, TrustedProxy,
+    SlidingWindowRateLimiter, SpamFilterHook, TrustedNetwork, TrustedProxy,
 };
 
 /// Async Tokio SMTP server with connection limiting, virtual routing, rate limiting,
@@ -42,6 +42,7 @@ pub struct SmtpServer {
     reject_unauthenticated_local_sender: bool,
     dkim_signer: Arc<RwLock<Option<Arc<DkimSigner>>>>,
     trusted_proxies: Vec<TrustedProxy>,
+    trusted_relay_networks: Vec<TrustedNetwork>,
     sink: Arc<dyn MailSink>,
 }
 
@@ -78,6 +79,7 @@ impl SmtpServer {
             reject_unauthenticated_local_sender: false,
             dkim_signer: Arc::new(RwLock::new(None)),
             trusted_proxies: Vec::new(),
+            trusted_relay_networks: Vec::new(),
             sink,
         }
     }
@@ -232,6 +234,18 @@ impl SmtpServer {
         self
     }
 
+    /// Peers (IP/CIDR) allowed to relay without AUTH — the Postfix
+    /// `mynetworks` model, for trusted internal services such as
+    /// dovecrate submitting Sieve vacation replies / redirects.
+    /// Trusted peers bypass the unauthenticated-local-sender check,
+    /// greylisting, the spam hook and rate limiting, and their local
+    /// senders are DKIM-signed like authenticated submission. Only
+    /// configure networks that cannot be reached from the internet.
+    pub fn with_trusted_relay_networks(mut self, networks: Vec<TrustedNetwork>) -> Self {
+        self.trusted_relay_networks = networks;
+        self
+    }
+
     /// Bind a listener socket and return both the `TcpListener` and its resolved `SocketAddr`.
     pub async fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), ServerError> {
         let listener = TcpListener::bind(addr).await?;
@@ -279,6 +293,7 @@ impl SmtpServer {
             dkim_signer: Arc::clone(&self.dkim_signer),
             proxy_protocol: listener_cfg.proxy_protocol,
             trusted_proxies: self.trusted_proxies.clone(),
+            trusted_relay_networks: self.trusted_relay_networks.clone(),
             sink: Arc::clone(&self.sink),
         });
 

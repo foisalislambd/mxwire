@@ -213,7 +213,13 @@ impl VirtualRouter {
 
         while let Some(curr) = queue.pop() {
             if !visited.insert(curr.clone()) {
-                continue; // cycle protection
+                // Cycle protection — except a forwarding alias that
+                // lists the mailbox itself (keep-copy): the revisit is
+                // the local copy, not a loop.
+                if table.mailboxes.contains(&curr) && !resolved.contains(&curr) {
+                    resolved.push(curr);
+                }
+                continue;
             }
             if let Some(targets) = table.aliases.get(&curr) {
                 for t in targets {

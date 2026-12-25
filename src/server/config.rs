@@ -61,6 +61,7 @@ impl ListenerConfig {
 }
 
 /// A trusted PROXY-protocol peer: a single IP or a CIDR range (`172.16.0.0/12`).
+/// Also used for `trusted_relay_networks` (Postfix `mynetworks`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustedProxy {
     network: IpAddr,
@@ -176,3 +177,6 @@ impl Default for ServerConfig {
         }
     }
 }
+
+/// CIDR network whose peers may relay without AUTH (see `SmtpServer::with_trusted_relay_networks`).
+pub type TrustedNetwork = TrustedProxy;
