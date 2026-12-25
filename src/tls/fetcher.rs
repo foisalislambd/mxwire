@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::{RData, RecordType};
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::{Resolver, TokioResolver};
 use reqwest::redirect::Policy;
 use tracing::debug;
 
@@ -88,7 +89,7 @@ impl MtaStsFetcher {
 /// and `MtaStsFetcher` (HTTPS policy fetch + cache).
 #[derive(Clone)]
 pub struct HickoryTlsPolicyResolver {
-    resolver: Arc<TokioAsyncResolver>,
+    resolver: Arc<TokioResolver>,
     fetcher: MtaStsFetcher,
 }
 
@@ -104,16 +105,22 @@ impl HickoryTlsPolicyResolver {
     /// Create a resolver using the system's `/etc/resolv.conf` configuration (falling back to default).
     pub fn from_system(timeout: Duration, cache: MtaStsCache) -> Result<Self, TlsError> {
         let mut opts = ResolverOpts::default();
-        opts.edns0 = true;
         opts.validate = true;
         let resolver = match hickory_resolver::system_conf::read_system_conf() {
             Ok((cfg, mut sys_opts)) => {
-                sys_opts.edns0 = true;
                 sys_opts.validate = true;
-                TokioAsyncResolver::tokio(cfg, sys_opts)
+                Resolver::builder_with_config(cfg, TokioRuntimeProvider::default())
+                    .with_options(sys_opts)
+                    .build()
             }
-            Err(_) => TokioAsyncResolver::tokio(ResolverConfig::default(), opts),
-        };
+            Err(_) => Resolver::builder_with_config(
+                ResolverConfig::default(),
+                TokioRuntimeProvider::default(),
+            )
+            .with_options(opts)
+            .build(),
+        }
+        .map_err(|err| TlsError::Config(format!("failed to build DNS resolver: {err}")))?;
         let fetcher = MtaStsFetcher::new(timeout, cache)?;
         Ok(Self {
             resolver: Arc::new(resolver),
@@ -127,8 +134,12 @@ impl HickoryTlsPolicyResolver {
         let query = format!("_mta-sts.{domain_lc}.");
         match self.resolver.txt_lookup(query).await {
             Ok(lookup) => {
-                for txt in lookup.iter() {
+                for record in lookup.answers() {
+                    let RData::TXT(txt) = &record.data else {
+                        continue;
+                    };
                     let joined: String = txt
+                        .txt_data
                         .iter()
                         .map(|chunk| String::from_utf8_lossy(chunk))
                         .collect();
@@ -150,8 +161,12 @@ impl HickoryTlsPolicyResolver {
         let query = format!("{}.", TlsRptRecord::query_name(domain));
         match self.resolver.txt_lookup(query).await {
             Ok(lookup) => {
-                for txt in lookup.iter() {
+                for record in lookup.answers() {
+                    let RData::TXT(txt) = &record.data else {
+                        continue;
+                    };
                     let joined: String = txt
+                        .txt_data
                         .iter()
                         .map(|chunk| String::from_utf8_lossy(chunk))
                         .collect();
@@ -187,12 +202,12 @@ impl TlsPolicyResolver for HickoryTlsPolicyResolver {
         };
 
         let mut records = Vec::new();
-        for rdata in lookup.iter() {
-            if let RData::TLSA(tlsa) = rdata {
-                let usage = u8::from(tlsa.cert_usage());
-                let selector = u8::from(tlsa.selector());
-                let matching = u8::from(tlsa.matching());
-                let data = tlsa.cert_data().to_vec();
+        for record in lookup.answers() {
+            if let RData::TLSA(tlsa) = &record.data {
+                let usage = u8::from(tlsa.cert_usage);
+                let selector = u8::from(tlsa.selector);
+                let matching = u8::from(tlsa.matching);
+                let data = tlsa.cert_data.clone();
                 if let Ok(rec) = TlsaRecord::from_raw(usage, selector, matching, data) {
                     records.push(rec);
                 }
@@ -210,10 +225,7 @@ impl TlsPolicyResolver for HickoryTlsPolicyResolver {
         let lookup = match self.resolver.lookup(qname.clone(), RecordType::TLSA).await {
             Ok(l) => l,
             Err(e) => {
-                if matches!(
-                    e.kind(),
-                    hickory_resolver::error::ResolveErrorKind::NoRecordsFound { .. }
-                ) {
+                if e.is_no_records_found() {
                     debug!(%qname, "no TLSA records found");
                     return Ok(TlsaLookupResult {
                         status: DnssecStatus::Insecure,
@@ -241,12 +253,12 @@ impl TlsPolicyResolver for HickoryTlsPolicyResolver {
         };
 
         let mut records = Vec::new();
-        for rdata in lookup.iter() {
-            if let RData::TLSA(tlsa) = rdata {
-                let usage = u8::from(tlsa.cert_usage());
-                let selector = u8::from(tlsa.selector());
-                let matching = u8::from(tlsa.matching());
-                let data = tlsa.cert_data().to_vec();
+        for record in lookup.answers() {
+            if let RData::TLSA(tlsa) = &record.data {
+                let usage = u8::from(tlsa.cert_usage);
+                let selector = u8::from(tlsa.selector);
+                let matching = u8::from(tlsa.matching);
+                let data = tlsa.cert_data.clone();
                 if let Ok(parsed) = TlsaRecord::from_raw(usage, selector, matching, data) {
                     records.push(parsed);
                 }

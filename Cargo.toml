@@ -1,13 +1,12 @@
 [package]
 name = "mxwire"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.88"
 description = "Memory-safe Rust SMTP MTA, submission server, DKIM signer, MTA-STS/DANE client, and disk queue"
 license = "MIT OR Apache-2.0"
 authors = ["Foisal Islam <foisalislambd@users.noreply.github.com>"]
 repository = "https://github.com/foisalislambd/mxwire"
-homepage = "https://github.com/foisalislambd/mxwire"
 readme = "README.md"
 keywords = ["smtp", "mta", "email", "mta-sts", "dane"]
 categories = ["network-programming", "email"]
@@ -48,13 +47,14 @@ base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-hickory-resolver = { version = "0.24", features = ["tokio-runtime", "dnssec-ring"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+getrandom = "0.4"
+hickory-resolver = { version = "0.26", features = ["tokio", "dnssec-ring"] }
 hmac = "0.12"
 md-5 = "0.10"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
-rsa = { version = "0.9", features = ["sha2", "pem"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
