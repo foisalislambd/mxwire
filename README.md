@@ -7,74 +7,143 @@
 
 **mxwire** is a fast, modern, async Rust SMTP Mail Transfer Agent (MTA) built with `#![forbid(unsafe_code)]`. It handles inbound MX reception, authenticated client submission, persistent disk-backed mail queuing with exponential backoff, outbound MX and LMTP delivery, DKIM signing (Ed25519 & RSA), and strict transport security via MTA-STS and DANE.
 
-## Highlights
+## Role in the mailox suite
 
-- **Full SMTP/ESMTP stack** — inbound MX (port 25), implicit TLS submission (port 465), and STARTTLS submission (port 587) with SASL PLAIN/LOGIN, PIPELINING, 8BITMIME, and SMTPUTF8.
-- **Reliable delivery & queue** — crash-safe filesystem queue, bounce/DSN generation, per-sender relay routing, and direct LMTP handoff to local mail stores.
-- **Modern email security** — native Rustls TLS, MTA-STS policy fetching & enforcement, DANE TLSA verification, Ed25519/RSA DKIM signing, sliding-window rate limits, and optional HTTP/Milter spam filtering with **mxshield**.
+mxwire is the SMTP engine of [mailox](https://github.com/foisalislambd/mailox), a self-hosted mail server suite made of five focused Rust engines. mailox is the control plane (admin panel, webmail, provisioning, TLS); mxwire moves the mail. In a mailox deployment it:
 
-## Quick Start
+- receives inbound mail on port 25 and hands local mail to [dovecrate](https://github.com/foisalislambd/dovecrate) over LMTP,
+- accepts authenticated submission from mail clients on ports 587/465 and DKIM-signs it,
+- asks [mxshield](https://github.com/foisalislambd/mxshield) to scan messages before accepting them,
+- reads mailboxes, aliases and app passwords from the shared PostgreSQL database that mailox provisions (see [Integration with mailox](#integration-with-mailox)).
 
-### 1. Install via Cargo
+It also runs standalone as a general-purpose MTA with static config-file routing.
 
-Available on [crates.io/crates/mxwire](https://crates.io/crates/mxwire):
+## Features
 
-```bash
-cargo install mxwire
-```
+- **Full SMTP/ESMTP stack** — inbound MX (port 25), implicit TLS submission (465), STARTTLS submission (587); SASL PLAIN/LOGIN, PIPELINING, 8BITMIME, SMTPUTF8, CHUNKING/BDAT.
+- **Reliable delivery & queue** — crash-safe filesystem queue with exponential backoff, bounce/DSN generation, per-sender relay (smarthost) routing, and direct LMTP handoff to local mail stores.
+- **Transport security** — native Rustls TLS, MTA-STS policy fetching and enforcement, DANE TLSA verification, configurable outbound TLS level.
+- **DKIM signing** — Ed25519 and RSA signing of authenticated submission, with a key-generation CLI that prints the DNS TXT record.
+- **Routing** — virtual domains, mailboxes, aliases, catch-alls and sender aliases; sender-login match enforcement so users can only send as themselves or a configured alias.
+- **Abuse controls** — sliding-window rate limits per IP and per user, connection limits, optional PROXY protocol support behind a trusted proxy.
+- **Spam filtering hook** — optional HTTP scan via mxshield (`POST /v1/scan`); the verdict drives accept / add-header / quarantine / tempfail / reject.
+- **Observability** — HTTP health and Prometheus metrics endpoint.
 
-### 2. Run with Docker
+## Quick start
+
+### Docker
 
 ```bash
 docker pull ghcr.io/foisalislambd/mxwire:latest
 docker run -d --name mxwire \
-  -p 25:25 -p 465:465 -p 587:587 -p 8081:8081 \
-  -v $(pwd)/mxwire.example.toml:/etc/mxwire/mxwire.toml:ro \
-  -v mxwire_queue:/var/lib/mxwire/queue \
+  -p 25:25 -p 465:465 -p 587:587 -p 127.0.0.1:8081:8081 \
+  -v $(pwd)/mxwire.toml:/etc/mxwire/mxwire.toml:ro \
+  -v mxwire-queue:/var/lib/mxwire/queue \
   ghcr.io/foisalislambd/mxwire:latest
+curl http://localhost:8081/healthz
 ```
 
-### 3. Build from Source
+The image runs `mxwire serve --config /etc/mxwire/mxwire.toml` as an unprivileged user. If you do not mount a config, the bundled example config is used — fine for a first look, not for production. Set `[queue] data_dir = "/var/lib/mxwire/queue"` in your config so the queue lands on the volume, and mount your TLS certificate/key at the paths your `[tls]` section points to.
+
+### Cargo
+
+Available on [crates.io/crates/mxwire](https://crates.io/crates/mxwire) (Rust 1.88+):
 
 ```bash
-git clone https://github.com/foisalislambd/mxwire.git
-cd mxwire
-cargo build --release
-./target/release/mxwire --help
+cargo install mxwire
+cp mxwire.example.toml mxwire.toml   # then edit hostname, TLS, routing
+mxwire serve --config mxwire.toml
 ```
 
-## Easy Usage & Configuration Guide
+## Configuration
 
-Copy the sample config and customize your hostname and domains:
+All configuration is one TOML file, passed with `--config`. Start from [`mxwire.example.toml`](mxwire.example.toml), which documents every option. The main sections:
 
-```bash
-cp mxwire.example.toml mxwire.toml
-```
+| Section | What it controls |
+| :--- | :--- |
+| `[server]` | `hostname`, message/recipient/connection limits, timeouts, sender-login enforcement, `trusted_proxies` for PROXY protocol |
+| `[tls]` | `cert_path` / `key_path` PEM files for STARTTLS and implicit TLS |
+| `[[listeners]]` | One entry per socket: `bind`, `mode` (`start_tls` / `implicit_tls`), `require_auth`, `require_tls_for_auth`, optional `proxy_protocol` |
+| `[queue]` | `data_dir`, poll interval, delivery concurrency, retry backoff (`initial_retry_secs`, `max_retry_secs`, `backoff_multiplier`, `max_age_secs`, `max_attempts`) |
+| `[outbound]` | `ehlo_domain`, timeouts, `tls_level` (e.g. `mta_sts`), optional global `relay_host` smarthost and `[[outbound.sender_relays]]` per-sender relays |
+| `[lmtp]` | Optional local delivery target (e.g. dovecrate) and its `local_domains` |
+| `[auth]` | Optional PostgreSQL `database_url` for mailbox / app-password authentication |
+| `[routing]` | `virtual_domains`, `mailboxes`, `aliases`, `catch_alls`, `sender_aliases` |
+| `[mxshield]` | Optional spam filter: `base_url`, `timeout_secs`, `fail_open` |
+| `[dkim]` | Signing `domain`, `selector`, `algorithm` (`ed25519` / `rsa`), `key_path` |
+| `[rate_limit]` | Window and per-IP / per-user message caps |
+| `[observability]` | Health/metrics HTTP `bind` |
+| `[logging]` | Log `level` |
 
-Minimal `mxwire.toml`:
+Minimal example:
 
 ```toml
+[server]
 hostname = "mail.example.com"
-queue_dir = "./var/queue"
-local_domains = ["example.com"]
 
-[listeners]
-smtp_bind = "0.0.0.0:25"
-smtps_bind = "0.0.0.0:465"
-submission_bind = "0.0.0.0:587"
-observability_bind = "0.0.0.0:8081"
+[tls]
+cert_path = "/etc/mxwire/tls/fullchain.pem"
+key_path = "/etc/mxwire/tls/privkey.pem"
+
+[[listeners]]
+bind = "0.0.0.0:25"
+mode = "start_tls"
+require_auth = false
+require_tls_for_auth = true
+
+[[listeners]]
+bind = "0.0.0.0:587"
+mode = "start_tls"
+require_auth = true
+require_tls_for_auth = true
+
+[[listeners]]
+bind = "0.0.0.0:465"
+mode = "implicit_tls"
+require_auth = true
+require_tls_for_auth = true
+
+[queue]
+data_dir = "/var/lib/mxwire/queue"
+
+[observability]
+bind = "0.0.0.0:8081"
 ```
 
-### Common CLI Commands
+Routing, sender-alias and DKIM changes reload on `SIGHUP` without dropping listeners.
+
+## Ports & protocols
+
+| Port | Protocol | Purpose |
+| :--- | :--- | :--- |
+| `25` | SMTP (STARTTLS) | Inbound MX reception |
+| `587` | SMTP submission (STARTTLS) | Authenticated client submission |
+| `465` | SMTPS (implicit TLS) | Authenticated client submission |
+| `8081` | HTTP | `GET /healthz`, `GET /metrics` (keep private) |
+
+Outbound delivery goes to remote MX hosts on port 25, or to your configured relay/LMTP target.
+
+## Integration with mailox
+
+In the full [mailox](https://github.com/foisalislambd/mailox) stack you normally do not configure mxwire by hand — mailox generates its config, certificates and DKIM keys, and provisions the data it reads:
+
+- **Accounts & routing:** with `[auth] database_url` set, mxwire authenticates submission against the mailboxes and app passwords mailox creates in PostgreSQL, so new mailboxes and aliases work without editing mxwire's config (routing/DKIM reload on `SIGHUP`).
+- **Local delivery:** mailox points `[lmtp]` at dovecrate, so accepted inbound mail is delivered straight into the mail store.
+- **Spam scanning:** mailox points `[mxshield] base_url` at mxshield; mxwire POSTs the raw message to `/v1/scan` with envelope headers and applies the returned action.
+- **Health:** mailox's watchdog polls `GET /healthz` on the observability port.
+
+Standalone, the same pieces work with static `[routing]` config and no database.
+
+## CLI
 
 ```bash
-# Start the SMTP/Submission server and outbound queue scheduler
+# Start the SMTP/submission server and outbound queue scheduler
 mxwire serve --config mxwire.toml
 
 # Inspect, flush, or delete messages in the persistent mail queue
-mxwire queue list --dir ./var/queue
-mxwire queue flush --dir ./var/queue
-mxwire queue delete --dir ./var/queue --id <MESSAGE-UUID>
+mxwire queue list --dir /var/lib/mxwire/queue
+mxwire queue flush --dir /var/lib/mxwire/queue
+mxwire queue delete --dir /var/lib/mxwire/queue --id <MESSAGE-UUID>
 
 # Generate a DKIM keypair (ed25519 or rsa) and print its DNS TXT record
 mxwire dkim keygen --domain example.com --selector mail --alg ed25519
@@ -83,18 +152,24 @@ mxwire dkim keygen --domain example.com --selector mail --alg ed25519
 mxwire test-mta-sts --domain example.com
 ```
 
-### Ports & Endpoints
+## Development
 
-| Port / Path | Purpose |
-| :--- | :--- |
-| `25` | Inbound SMTP / MX reception (STARTTLS) |
-| `465` | Implicit TLS client submission (SMTPS) |
-| `587` | Authenticated client submission (STARTTLS) |
-| `8081` | Observability HTTP server (`GET /healthz`, `GET /metrics`) |
+Requires Rust 1.88+ (see `rust-version` in `Cargo.toml`).
 
-## The Mailox Suite
+```bash
+git clone https://github.com/foisalislambd/mxwire.git
+cd mxwire
+cargo build --release
+cargo test --workspace --all-targets
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+```
 
-Mailox is built as five focused, standalone Rust engines that work seamlessly together or independently:
+`#![forbid(unsafe_code)]` is enforced. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## The mailox suite
+
+Mailox is built as five focused, standalone Rust engines that work together or independently:
 
 | Engine | Crate | Role |
 | :--- | :--- | :--- |
