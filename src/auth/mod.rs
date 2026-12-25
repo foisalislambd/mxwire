@@ -14,8 +14,8 @@ pub use auth_backend::{
     InMemoryAuthBackend, PgAuthBackend, MAILBOX_AUTH_SCHEMA_SQL,
 };
 pub use dkim::{
-    verify_dkim, Canonicalization, DkimKeyPair, DkimResult, DkimSigner, DkimSigningKey,
-    RsaDkimKeyPair,
+    verify_dkim, verify_dkim_all, Canonicalization, DkimKeyPair, DkimResult, DkimSigner,
+    DkimSigningKey, RsaDkimKeyPair,
 };
 pub use dmarc::{
     domains_aligned, evaluate_dmarc, AlignmentMode, DmarcEvaluation, DmarcPolicy, DmarcRecord,

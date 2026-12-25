@@ -8,8 +8,8 @@ use crate::proto::{
     ReversePath, SmtpCommand, SmtpReply,
 };
 use crate::tls::{
-    build_client_config, build_dane_client_config, build_opportunistic_client_config,
-    TlsPolicySource, TlsSecurityLevel, TlsaRecord,
+    build_client_config, build_dane_client_config, build_opportunistic_client_config, PolicyEngine,
+    TlsPolicyResolver, TlsPolicySource, TlsSecurityLevel, TlsaRecord,
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
-use tracing::{debug, info_span, Instrument};
+use tracing::{debug, info_span, warn, Instrument};
 
 use crate::client::{ClientError, MxResolver, MxTarget, SenderRelayMap};
 
@@ -68,6 +68,10 @@ pub struct OutboundMessage {
 pub struct DeliveryReport {
     pub target: MxTarget,
     pub tls_used: bool,
+    /// Delivered in plaintext after an opportunistic STARTTLS attempt
+    /// failed (Postfix `may` fallback). Always `false` when TLS was used
+    /// or never attempted.
+    pub tls_fallback: bool,
     pub response_code: u16,
     pub response_message: String,
 }
@@ -165,6 +169,10 @@ pub struct SmtpClient {
     dkim_signer: Option<Arc<DkimSigner>>,
     relay_map: Option<Arc<SenderRelayMap>>,
     pool: Option<Arc<SmtpConnectionPool>>,
+    /// Per-domain DANE/MTA-STS policy engine + resolver, consulted on
+    /// direct-MX delivery when the configured level is opportunistic
+    /// (`may`/`dane`/`mta_sts`). Never consulted for relayhosts.
+    tls_policy: Option<(Arc<PolicyEngine>, Arc<dyn TlsPolicyResolver>)>,
 }
 
 impl std::fmt::Debug for SmtpClient {
@@ -173,6 +181,7 @@ impl std::fmt::Debug for SmtpClient {
             .field("options", &self.options)
             .field("dkim_enabled", &self.dkim_signer.is_some())
             .field("relay_map_enabled", &self.relay_map.is_some())
+            .field("tls_policy_enabled", &self.tls_policy.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -186,6 +195,7 @@ impl SmtpClient {
             dkim_signer: None,
             relay_map: None,
             pool: None,
+            tls_policy: None,
         })
     }
 
@@ -196,6 +206,7 @@ impl SmtpClient {
             dkim_signer: None,
             relay_map: None,
             pool: None,
+            tls_policy: None,
         }
     }
 
@@ -214,6 +225,22 @@ impl SmtpClient {
     /// Attach a Mailcow-style sender-dependent relayhost lookup table.
     pub fn with_sender_relay_map(mut self, map: Arc<SenderRelayMap>) -> Self {
         self.relay_map = Some(map);
+        self
+    }
+
+    /// Attach the per-domain DANE/MTA-STS policy engine consulted before
+    /// direct-MX delivery. Only applies when the configured TLS level is
+    /// opportunistic (`may`/`dane`/`mta_sts`): a domain publishing an
+    /// authenticated TLSA set or an MTA-STS `enforce` policy is upgraded to
+    /// mandatory verified TLS, every other domain stays opportunistic with
+    /// plaintext fallback. Explicit levels (`none`/`encrypt`/`verify`/
+    /// `dane_only`) and relayhost delivery never consult it.
+    pub fn with_tls_policy(
+        mut self,
+        engine: Arc<PolicyEngine>,
+        resolver: Arc<dyn TlsPolicyResolver>,
+    ) -> Self {
+        self.tls_policy = Some((engine, resolver));
         self
     }
 
@@ -238,6 +265,9 @@ impl SmtpClient {
                         dkim_signer: self.dkim_signer.clone(),
                         relay_map: None,
                         pool: self.pool.clone(),
+                        // Recipient-domain policy must not be applied to a
+                        // smarthost; the relay's own TLS terms govern.
+                        tls_policy: None,
                     };
                     return if relay.implicit_tls {
                         relay_client
@@ -257,7 +287,10 @@ impl SmtpClient {
 
         let mut last_err = None;
         for target in &targets {
-            match self.deliver_to_target(target, msg).await {
+            match self
+                .deliver_to_mx_target(recipient_domain, target, msg)
+                .await
+            {
                 Ok(report) => return Ok(report),
                 Err(e @ ClientError::PermanentRemote { .. }) => return Err(e),
                 Err(e) => {
@@ -268,6 +301,49 @@ impl SmtpClient {
         }
 
         Err(last_err.unwrap_or_else(|| ClientError::NoMxTargets(recipient_domain.to_string())))
+    }
+
+    /// Deliver to one MX target, first resolving the recipient domain's
+    /// DANE/MTA-STS policy when a policy engine is attached and the
+    /// configured level consults it. A policy failure (e.g. MTA-STS
+    /// `enforce` MX mismatch) fails this target only; the caller tries the
+    /// next MX, and the queue's bounded retry policy caps total deferral.
+    async fn deliver_to_mx_target(
+        &self,
+        recipient_domain: &str,
+        target: &MxTarget,
+        msg: &OutboundMessage,
+    ) -> Result<DeliveryReport, ClientError> {
+        if let Some((engine, resolver)) = &self.tls_policy {
+            if self.options.tls_level.consults_policy() {
+                let policy = engine
+                    .resolve(
+                        resolver.as_ref(),
+                        recipient_domain,
+                        &target.exchange,
+                        target.port,
+                    )
+                    .await
+                    .map_err(|e| {
+                        warn!(
+                            domain = %recipient_domain,
+                            exchange = %target.exchange,
+                            error = %e,
+                            "TLS policy resolution failed for MX target; deferring this target"
+                        );
+                        ClientError::Tls(e)
+                    })?;
+                debug!(
+                    domain = %recipient_domain,
+                    exchange = %target.exchange,
+                    level = ?policy.level,
+                    require_tls = policy.require_tls,
+                    "resolved outbound TLS policy"
+                );
+                return self.deliver_with_policy(target, msg, &policy).await;
+            }
+        }
+        self.deliver_to_target(target, msg).await
     }
 
     /// Deliver a message directly to a specific `MxTarget` using plaintext or STARTTLS.
@@ -335,6 +411,7 @@ impl SmtpClient {
             Ok(DeliveryReport {
                 target: target.clone(),
                 tls_used: true,
+                tls_fallback: false,
                 response_code: code,
                 response_message,
             })
@@ -358,6 +435,8 @@ impl SmtpClient {
             dkim_signer: self.dkim_signer.clone(),
             relay_map: None,
             pool: self.pool.clone(),
+            // Policy already resolved for this target; do not re-consult.
+            tls_policy: None,
         };
         let dane = match &policy.source {
             TlsPolicySource::Dane(recs) => Some(recs.clone()),
@@ -372,46 +451,109 @@ impl SmtpClient {
         msg: &OutboundMessage,
         dane_records: Option<Vec<TlsaRecord>>,
     ) -> Result<DeliveryReport, ClientError> {
+        let has_dane = dane_records.as_ref().is_some_and(|r| !r.is_empty());
+        match self.deliver_attempt(target, msg, dane_records, false).await {
+            Ok(report) => Ok(report),
+            Err(attempt) => {
+                // Postfix `smtp_tls_security_level = may`: an opportunistic
+                // STARTTLS failure (broken handshake, expired/untrusted
+                // certificate, STARTTLS refused) retries exactly once in
+                // plaintext on a fresh connection instead of deferring.
+                // Never when policy requires TLS (MTA-STS enforce, DANE,
+                // explicit encrypt/verify/dane_only), never with AUTH
+                // credentials to leak, and never after message submission
+                // has begun (the failure must be in the TLS phase).
+                let may_fallback = attempt.tls_phase
+                    && self.options.tls_level.allows_plaintext_fallback()
+                    && !has_dane
+                    && self.options.auth.is_none();
+                if !may_fallback {
+                    return Err(attempt.error);
+                }
+                warn!(
+                    exchange = %target.exchange,
+                    port = target.port,
+                    level = ?self.options.tls_level,
+                    error = %attempt.error,
+                    "opportunistic STARTTLS failed; retrying once in plaintext"
+                );
+                let mut report = self
+                    .deliver_attempt(target, msg, None, true)
+                    .await
+                    .map_err(|e| e.error)?;
+                report.tls_fallback = true;
+                Ok(report)
+            }
+        }
+    }
+
+    /// One delivery attempt. With `force_plaintext`, STARTTLS is not
+    /// attempted even if advertised (the bounded fallback retry).
+    /// Errors are tagged with whether they occurred in the TLS phase
+    /// (STARTTLS command, handshake/certificate validation, post-TLS EHLO),
+    /// before authentication or message submission began.
+    async fn deliver_attempt(
+        &self,
+        target: &MxTarget,
+        msg: &OutboundMessage,
+        dane_records: Option<Vec<TlsaRecord>>,
+        force_plaintext: bool,
+    ) -> Result<DeliveryReport, AttemptError> {
+        let must_tls = self.options.tls_level.requires_tls();
+
         // Attempt pooled connection reuse first (Postfix scache parity).
-        if let Some(pool) = &self.pool {
-            if let Some(mut pooled) = pool.take(&target.exchange, target.port) {
-                let rset_ok = match &mut pooled.stream {
-                    PooledStream::Plain(r) => {
-                        write_cmd(r, &SmtpCommand::Rset, self.options.command_timeout)
-                            .await
-                            .is_ok()
-                            && read_reply(r, self.options.command_timeout)
-                                .await
-                                .is_ok_and(|rep| rep.code == 250)
-                    }
-                    PooledStream::Tls(r) => {
-                        write_cmd(r, &SmtpCommand::Rset, self.options.command_timeout)
-                            .await
-                            .is_ok()
-                            && read_reply(r, self.options.command_timeout)
-                                .await
-                                .is_ok_and(|rep| rep.code == 250)
-                    }
-                };
-                if rset_ok {
-                    let send_res = match &mut pooled.stream {
-                        PooledStream::Plain(r) => {
-                            self.send_message_only(r, &pooled.exts, msg, false).await
+        // A pooled plaintext connection must never satisfy a mandatory-TLS
+        // policy, and the forced-plaintext fallback always uses a fresh
+        // connection so its behaviour is exactly one plaintext attempt.
+        if !force_plaintext {
+            if let Some(pool) = &self.pool {
+                if let Some(mut pooled) = pool.take(&target.exchange, target.port) {
+                    if must_tls && !pooled.tls_used {
+                        debug!(
+                            exchange = %target.exchange,
+                            "dropping pooled plaintext connection: TLS is required"
+                        );
+                    } else {
+                        let rset_ok = match &mut pooled.stream {
+                            PooledStream::Plain(r) => {
+                                write_cmd(r, &SmtpCommand::Rset, self.options.command_timeout)
+                                    .await
+                                    .is_ok()
+                                    && read_reply(r, self.options.command_timeout)
+                                        .await
+                                        .is_ok_and(|rep| rep.code == 250)
+                            }
+                            PooledStream::Tls(r) => {
+                                write_cmd(r, &SmtpCommand::Rset, self.options.command_timeout)
+                                    .await
+                                    .is_ok()
+                                    && read_reply(r, self.options.command_timeout)
+                                        .await
+                                        .is_ok_and(|rep| rep.code == 250)
+                            }
+                        };
+                        if rset_ok {
+                            let send_res = match &mut pooled.stream {
+                                PooledStream::Plain(r) => {
+                                    self.send_message_only(r, &pooled.exts, msg, false).await
+                                }
+                                PooledStream::Tls(r) => {
+                                    self.send_message_only(r, &pooled.exts, msg, false).await
+                                }
+                            };
+                            if let Ok((code, response_message)) = send_res {
+                                let tls_used = pooled.tls_used;
+                                pooled.uses += 1;
+                                pool.put(&target.exchange, target.port, pooled);
+                                return Ok(DeliveryReport {
+                                    target: target.clone(),
+                                    tls_used,
+                                    tls_fallback: false,
+                                    response_code: code,
+                                    response_message,
+                                });
+                            }
                         }
-                        PooledStream::Tls(r) => {
-                            self.send_message_only(r, &pooled.exts, msg, false).await
-                        }
-                    };
-                    if let Ok((code, response_message)) = send_res {
-                        let tls_used = pooled.tls_used;
-                        pooled.uses += 1;
-                        pool.put(&target.exchange, target.port, pooled);
-                        return Ok(DeliveryReport {
-                            target: target.clone(),
-                            tls_used,
-                            response_code: code,
-                            response_message,
-                        });
                     }
                 }
             }
@@ -420,67 +562,79 @@ impl SmtpClient {
         let addr = format!("{}:{}", target.exchange, target.port);
         let tcp = timeout(self.options.connect_timeout, TcpStream::connect(&addr))
             .await
-            .map_err(|_| ClientError::Timeout)??;
+            .map_err(|_| AttemptError::plain(ClientError::Timeout))?
+            .map_err(|e| AttemptError::plain(ClientError::from(e)))?;
 
         let mut reader = BufReader::new(tcp);
 
         // 220 greeting
-        let greeting = read_reply(&mut reader, self.options.command_timeout).await?;
-        expect_code(&greeting, 220)?;
+        let greeting = read_reply(&mut reader, self.options.command_timeout)
+            .await
+            .map_err(AttemptError::plain)?;
+        expect_code(&greeting, 220).map_err(AttemptError::plain)?;
 
         // Initial EHLO
-        let exts = self.send_ehlo(&mut reader).await?;
+        let exts = self
+            .send_ehlo(&mut reader)
+            .await
+            .map_err(AttemptError::plain)?;
         let remote_supports_starttls = exts.iter().any(|e| matches!(e, EsmtpExtension::StartTls));
 
-        let must_tls = matches!(
-            self.options.tls_level,
-            TlsSecurityLevel::Encrypt
-                | TlsSecurityLevel::Verify
-                | TlsSecurityLevel::DaneOnly
-                | TlsSecurityLevel::MtaSts
-        );
-        let want_tls = self.options.tls_level != TlsSecurityLevel::None && remote_supports_starttls;
+        let want_tls = !force_plaintext
+            && self.options.tls_level != TlsSecurityLevel::None
+            && remote_supports_starttls;
 
         if must_tls && !remote_supports_starttls {
-            return Err(ClientError::Tls(crate::tls::TlsError::PolicyViolation {
-                domain: target.exchange.clone(),
-                reason: "remote MTA does not advertise STARTTLS".to_string(),
-            }));
+            return Err(AttemptError::plain(ClientError::Tls(
+                crate::tls::TlsError::PolicyViolation {
+                    domain: target.exchange.clone(),
+                    reason: "remote MTA does not advertise STARTTLS".to_string(),
+                },
+            )));
         }
 
         if want_tls {
+            // Everything up to the post-TLS EHLO is the TLS phase: failures
+            // here happen before AUTH/MAIL, so an opportunistic retry in
+            // plaintext cannot duplicate or leak anything.
+            let tls_phase = |e: ClientError| AttemptError {
+                error: e,
+                tls_phase: true,
+            };
             write_cmd(
                 &mut reader,
                 &SmtpCommand::StartTls,
                 self.options.command_timeout,
             )
-            .await?;
-            let tls_reply = read_reply(&mut reader, self.options.command_timeout).await?;
-            expect_code(&tls_reply, 220)?;
+            .await
+            .map_err(tls_phase)?;
+            let tls_reply = read_reply(&mut reader, self.options.command_timeout)
+                .await
+                .map_err(tls_phase)?;
+            expect_code(&tls_reply, 220).map_err(tls_phase)?;
 
             let server_name = ServerName::try_from(target.exchange.clone()).map_err(|e| {
-                ClientError::Tls(crate::tls::TlsError::Config(format!(
+                tls_phase(ClientError::Tls(crate::tls::TlsError::Config(format!(
                     "invalid TLS SNI '{}': {e}",
                     target.exchange
-                )))
+                ))))
             })?;
 
             let tls_cfg = if let Some(recs) = dane_records.filter(|r| !r.is_empty()) {
-                build_dane_client_config(recs)?
+                build_dane_client_config(recs).map_err(|e| AttemptError::plain(e.into()))?
             } else if matches!(
                 self.options.tls_level,
-                TlsSecurityLevel::Verify | TlsSecurityLevel::MtaSts
+                TlsSecurityLevel::Verify | TlsSecurityLevel::MtaSts | TlsSecurityLevel::Dane
             ) {
+                // Verified PKIX: explicit verify / MTA-STS enforce, and the
+                // `dane` level without TLSA records (its failure then falls
+                // back to plaintext under opportunistic semantics).
                 Arc::clone(&self.tls_config)
             } else {
-                // Opportunistic STARTTLS: prefer verified config if custom roots were injected,
-                // or opportunistic verifier for May/Encrypt when self-signed peer certs are used.
-                match self.options.tls_level {
-                    TlsSecurityLevel::May | TlsSecurityLevel::Encrypt => {
-                        build_opportunistic_client_config()?
-                    }
-                    _ => Arc::clone(&self.tls_config),
-                }
+                // `may`/`encrypt`: encrypt opportunistically even with a
+                // self-signed/expired peer certificate (Postfix `may` does
+                // not verify); only a broken handshake falls back.
+                build_opportunistic_client_config().map_err(|e| AttemptError::plain(e.into()))?
             };
 
             let connector = TlsConnector::from(tls_cfg);
@@ -490,17 +644,20 @@ impl SmtpClient {
                 connector.connect(server_name, tcp_inner),
             )
             .await
-            .map_err(|_| ClientError::Timeout)??;
+            .map_err(|_| tls_phase(ClientError::Timeout))?
+            .map_err(|e| tls_phase(ClientError::from(e)))?;
 
             let mut tls_reader = BufReader::new(tls_stream);
             // RFC 3207 §4.2: MUST re-issue EHLO after STARTTLS
-            let tls_exts = self.send_ehlo(&mut tls_reader).await?;
+            let tls_exts = self.send_ehlo(&mut tls_reader).await.map_err(tls_phase)?;
             let keep_alive = self.pool.is_some();
             self.authenticate_session(&mut tls_reader, &tls_exts)
-                .await?;
+                .await
+                .map_err(AttemptError::plain)?;
             let (code, response_message) = self
                 .send_message_only(&mut tls_reader, &tls_exts, msg, !keep_alive)
-                .await?;
+                .await
+                .map_err(AttemptError::plain)?;
             if let Some(pool) = &self.pool {
                 pool.put(
                     &target.exchange,
@@ -518,31 +675,48 @@ impl SmtpClient {
             Ok(DeliveryReport {
                 target: target.clone(),
                 tls_used: true,
+                tls_fallback: false,
                 response_code: code,
                 response_message,
             })
         } else {
-            let keep_alive = self.pool.is_some();
-            self.authenticate_session(&mut reader, &exts).await?;
+            if self.options.tls_level != TlsSecurityLevel::None
+                && !remote_supports_starttls
+                && !force_plaintext
+            {
+                debug!(
+                    exchange = %target.exchange,
+                    level = ?self.options.tls_level,
+                    "remote MTA does not advertise STARTTLS; delivering in plaintext (opportunistic)"
+                );
+            }
+            let keep_alive = self.pool.is_some() && !force_plaintext;
+            self.authenticate_session(&mut reader, &exts)
+                .await
+                .map_err(AttemptError::plain)?;
             let (code, response_message) = self
                 .send_message_only(&mut reader, &exts, msg, !keep_alive)
-                .await?;
-            if let Some(pool) = &self.pool {
-                pool.put(
-                    &target.exchange,
-                    target.port,
-                    PooledConn {
-                        stream: PooledStream::Plain(reader),
-                        exts,
-                        tls_used: false,
-                        last_used: Instant::now(),
-                        uses: 1,
-                    },
-                );
+                .await
+                .map_err(AttemptError::plain)?;
+            if keep_alive {
+                if let Some(pool) = &self.pool {
+                    pool.put(
+                        &target.exchange,
+                        target.port,
+                        PooledConn {
+                            stream: PooledStream::Plain(reader),
+                            exts,
+                            tls_used: false,
+                            last_used: Instant::now(),
+                            uses: 1,
+                        },
+                    );
+                }
             }
             Ok(DeliveryReport {
                 target: target.clone(),
                 tls_used: false,
+                tls_fallback: false,
                 response_code: code,
                 response_message,
             })
@@ -765,6 +939,23 @@ impl SmtpClient {
         }
 
         Ok((final_reply.code, final_reply.lines.join(" ")))
+    }
+}
+
+/// Delivery-attempt failure tagged with its phase: `tls_phase` failures
+/// happened during STARTTLS/handshake/post-TLS EHLO, before AUTH or message
+/// submission, so an opportunistic plaintext retry is safe.
+struct AttemptError {
+    error: ClientError,
+    tls_phase: bool,
+}
+
+impl AttemptError {
+    fn plain(error: ClientError) -> Self {
+        Self {
+            error,
+            tls_phase: false,
+        }
     }
 }
 

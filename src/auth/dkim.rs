@@ -238,12 +238,21 @@ pub enum DkimResult {
 
 /// RFC 6376 / RFC 8463 DKIM signer supporting `ed25519-sha256` and `rsa-sha256`
 /// with `relaxed/relaxed` canonicalization.
+///
+/// Dual signing: attach a second key with [`DkimSigner::with_second_key`]
+/// (conventionally Ed25519 selector `mailox` plus RSA selector `mailox-rsa`
+/// for the same domain, so receivers that cannot verify Ed25519 still get a
+/// valid RSA signature). [`DkimSigner::sign_message`] then prepends one
+/// `DKIM-Signature` header per configured key, adding only the signatures
+/// that are not already present.
 #[derive(Debug, Clone)]
 pub struct DkimSigner {
     pub domain: String,
     pub selector: String,
     pub headers: Vec<String>,
     pub key: DkimSigningKey,
+    /// Optional second signing key with its own selector (dual signing).
+    second: Option<(String, DkimSigningKey)>,
 }
 
 impl DkimSigner {
@@ -263,11 +272,74 @@ impl DkimSigner {
                 "message-id".to_string(),
             ],
             key: key.into(),
+            second: None,
         }
     }
 
-    /// Sign an RFC 5322 raw email message and return the formatted `DKIM-Signature` header line.
+    /// Attach a second signing key under its own selector for dual signing
+    /// (e.g. primary Ed25519 `mailox` + second RSA `mailox-rsa`).
+    ///
+    /// The second selector must differ from the primary selector; each
+    /// selector needs its own DNS TXT record at
+    /// `<selector>._domainkey.<domain>`.
+    pub fn with_second_key(
+        mut self,
+        selector: impl Into<String>,
+        key: impl Into<DkimSigningKey>,
+    ) -> Result<Self, AuthError> {
+        let selector = selector.into();
+        if selector.trim().is_empty() {
+            return Err(AuthError::InvalidDkim(
+                "second DKIM selector must not be empty".to_string(),
+            ));
+        }
+        if selector == self.selector {
+            return Err(AuthError::InvalidDkim(format!(
+                "second DKIM selector '{selector}' duplicates the primary selector"
+            )));
+        }
+        self.second = Some((selector, key.into()));
+        Ok(self)
+    }
+
+    /// All configured `(selector, algorithm)` pairs, primary first.
+    pub fn identities(&self) -> Vec<(&str, &'static str)> {
+        let mut out = vec![(self.selector.as_str(), self.key.algorithm_name())];
+        if let Some((selector, key)) = &self.second {
+            out.push((selector.as_str(), key.algorithm_name()));
+        }
+        out
+    }
+
+    /// Whether dual signing is configured (a second key is attached).
+    pub fn is_dual(&self) -> bool {
+        self.second.is_some()
+    }
+
+    /// Sign an RFC 5322 raw email message with the primary key and return
+    /// the formatted `DKIM-Signature` header line.
     pub fn sign(&self, raw_message: &[u8]) -> Result<String, AuthError> {
+        self.sign_with(&self.selector, &self.key, raw_message)
+    }
+
+    /// Sign with every configured key (primary + second, when attached) and
+    /// return one `DKIM-Signature` header line per key, primary first.
+    /// Signatures already present on the message are not filtered here;
+    /// see [`DkimSigner::sign_message`] for the idempotent form.
+    pub fn sign_all(&self, raw_message: &[u8]) -> Result<Vec<String>, AuthError> {
+        let mut out = vec![self.sign(raw_message)?];
+        if let Some((selector, key)) = &self.second {
+            out.push(self.sign_with(selector, key, raw_message)?);
+        }
+        Ok(out)
+    }
+
+    fn sign_with(
+        &self,
+        selector: &str,
+        key: &DkimSigningKey,
+        raw_message: &[u8],
+    ) -> Result<String, AuthError> {
         let (headers_raw, body_raw) = split_headers_and_body(raw_message);
         let parsed_headers = parse_headers(headers_raw);
 
@@ -297,17 +369,17 @@ impl DkimSigner {
         }
 
         let header_list = signed_names.join(":");
-        let alg = self.key.algorithm_name();
+        let alg = key.algorithm_name();
         let dkim_value_without_b = format!(
             "v=1; a={alg}; c=relaxed/relaxed; d={}; s={}; h={}; bh={}; b=",
-            self.domain, self.selector, header_list, body_hash
+            self.domain, selector, header_list, body_hash
         );
 
         signing_input.extend_from_slice(
             canonicalize_header_relaxed("dkim-signature", &dkim_value_without_b).as_bytes(),
         );
 
-        let sig_b64 = match &self.key {
+        let sig_b64 = match key {
             DkimSigningKey::Ed25519(kp) => {
                 // RFC 8463 §3.3: Ed25519 signs the SHA-256 hash of the canonicalized header input.
                 let header_digest = Sha256::digest(&signing_input);
@@ -337,8 +409,7 @@ impl DkimSigner {
         domain == self.domain || domain.ends_with(&format!(".{}", self.domain))
     }
 
-    /// Whether `raw_message` already carries a `DKIM-Signature` for this domain+selector.
-    pub fn already_signed(&self, raw_message: &[u8]) -> bool {
+    fn has_signature(&self, raw_message: &[u8], selector: &str) -> bool {
         let (headers_raw, _) = split_headers_and_body(raw_message);
         parse_headers(headers_raw).iter().any(|(name, value)| {
             if !name.eq_ignore_ascii_case("dkim-signature") {
@@ -347,34 +418,84 @@ impl DkimSigner {
             let tags = parse_tag_list(value);
             tags.get("d")
                 .is_some_and(|d| d.eq_ignore_ascii_case(&self.domain))
-                && tags.get("s").is_some_and(|s| s == &self.selector)
+                && tags.get("s").is_some_and(|s| s == selector)
         })
     }
 
-    /// Sign `raw_message` and return a new buffer with the `DKIM-Signature` header prepended.
+    /// Whether `raw_message` already carries every configured signature
+    /// (primary, plus the second key's when dual signing is configured).
+    /// A partially signed message (e.g. Ed25519 present, RSA missing)
+    /// returns `false` so [`DkimSigner::sign_message`] can complete it.
+    pub fn already_signed(&self, raw_message: &[u8]) -> bool {
+        self.has_signature(raw_message, &self.selector)
+            && self
+                .second
+                .as_ref()
+                .is_none_or(|(selector, _)| self.has_signature(raw_message, selector))
+    }
+
+    /// Sign `raw_message` and return a new buffer with the missing
+    /// `DKIM-Signature` header(s) prepended: one per configured key that is
+    /// not already present, so re-signing never stacks duplicates and a
+    /// partially signed message only gains the missing signature.
     pub fn sign_message(&self, raw_message: &[u8]) -> Result<Vec<u8>, AuthError> {
-        let sig_header = self.sign(raw_message)?;
-        let mut out = Vec::with_capacity(sig_header.len() + 2 + raw_message.len());
-        out.extend_from_slice(sig_header.as_bytes());
-        out.extend_from_slice(b"\r\n");
+        let mut headers = Vec::new();
+        if !self.has_signature(raw_message, &self.selector) {
+            headers.push(self.sign(raw_message)?);
+        }
+        if let Some((selector, key)) = &self.second {
+            if !self.has_signature(raw_message, selector) {
+                headers.push(self.sign_with(selector, key, raw_message)?);
+            }
+        }
+        if headers.is_empty() {
+            return Ok(raw_message.to_vec());
+        }
+        let mut out = Vec::with_capacity(
+            headers.iter().map(|h| h.len() + 2).sum::<usize>() + raw_message.len(),
+        );
+        for header in &headers {
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
         out.extend_from_slice(raw_message);
         Ok(out)
     }
 }
 
-/// Verify the `DKIM-Signature` header in an RFC 5322 message using `DnsResolver`.
-/// Supports both `ed25519-sha256` and `rsa-sha256`.
+/// Verify the first `DKIM-Signature` header in an RFC 5322 message using
+/// `DnsResolver`. Supports both `ed25519-sha256` and `rsa-sha256`.
+/// For dual-signed mail use [`verify_dkim_all`].
 pub async fn verify_dkim<R: DnsResolver>(resolver: &R, raw_message: &[u8]) -> DkimResult {
+    verify_dkim_all(resolver, raw_message)
+        .await
+        .into_iter()
+        .next()
+        .unwrap_or(DkimResult::None)
+}
+
+/// Verify every `DKIM-Signature` header in an RFC 5322 message (dual
+/// Ed25519 + RSA signing produces two), one result per header in message
+/// order. Empty when the message carries no signature.
+pub async fn verify_dkim_all<R: DnsResolver>(resolver: &R, raw_message: &[u8]) -> Vec<DkimResult> {
     let (headers_raw, body_raw) = split_headers_and_body(raw_message);
     let parsed_headers = parse_headers(headers_raw);
 
-    let Some((_, sig_val)) = parsed_headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("dkim-signature"))
-    else {
-        return DkimResult::None;
-    };
+    let mut results = Vec::new();
+    for (name, sig_val) in &parsed_headers {
+        if name.eq_ignore_ascii_case("dkim-signature") {
+            results.push(verify_one(resolver, &parsed_headers, body_raw, sig_val).await);
+        }
+    }
+    results
+}
 
+async fn verify_one<R: DnsResolver>(
+    resolver: &R,
+    parsed_headers: &[(String, String)],
+    body_raw: &[u8],
+    sig_val: &str,
+) -> DkimResult {
     let tags = parse_tag_list(sig_val);
     let alg = tags
         .get("a")

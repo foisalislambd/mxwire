@@ -79,12 +79,12 @@ All configuration is one TOML file, passed with `--config`. Start from [`mxwire.
 | `[tls]` | `cert_path` / `key_path` PEM files for STARTTLS and implicit TLS |
 | `[[listeners]]` | One entry per socket: `bind`, `mode` (`start_tls` / `implicit_tls`), `require_auth`, `require_tls_for_auth`, optional `proxy_protocol` |
 | `[queue]` | `data_dir`, poll interval, delivery concurrency, retry backoff (`initial_retry_secs`, `max_retry_secs`, `backoff_multiplier`, `max_age_secs`, `max_attempts`) |
-| `[outbound]` | `ehlo_domain`, timeouts, `tls_level` (e.g. `mta_sts`), optional global `relay_host` smarthost and `[[outbound.sender_relays]]` per-sender relays |
+| `[outbound]` | `ehlo_domain`, timeouts, `tls_level` (`may` opportunistic with plaintext fallback; `dane`/`mta_sts` add per-domain enforcement where published; `encrypt`/`verify`/`dane_only`/`none` explicit), optional global `relay_host` smarthost and `[[outbound.sender_relays]]` per-sender relays |
 | `[lmtp]` | Optional local delivery target (e.g. dovecrate) and its `local_domains` |
 | `[auth]` | Optional PostgreSQL `database_url` for mailbox / app-password authentication |
 | `[routing]` | `virtual_domains`, `mailboxes`, `aliases`, `catch_alls`, `sender_aliases` |
 | `[mxshield]` | Optional spam filter: `base_url`, `timeout_secs`, `fail_open` |
-| `[dkim]` | Signing `domain`, `selector`, `algorithm` (`ed25519` / `rsa`), `key_path` |
+| `[dkim]` | Signing `domain`, `selector`, `algorithm` (`ed25519` / `rsa`), `key_path`, plus optional `second_selector`/`second_algorithm`/`second_key_path` for dual Ed25519 + RSA signing |
 | `[rate_limit]` | Window and per-IP / per-user message caps |
 | `[observability]` | Health/metrics HTTP `bind` |
 | `[logging]` | Log `level` |

@@ -6,12 +6,27 @@ use crate::tls::{
 };
 
 /// Outbound SMTP TLS security level (modeled after Postfix + postfix-tlspol).
+///
+/// Two roles share this enum, and the distinction matters:
+///
+/// * As the **configured default** (`[outbound] tls_level`), `May`, `Dane`
+///   and `MtaSts` are all opportunistic baselines: [`PolicyEngine`] consults
+///   DANE TLSA and MTA-STS per recipient domain and only upgrades to a
+///   mandatory level when the domain actually publishes an authenticated
+///   TLSA set or an MTA-STS `enforce` policy. A domain with neither gets
+///   Postfix `smtp_tls_security_level = may` behaviour — try STARTTLS, and
+///   on handshake/certificate failure retry once in plaintext instead of
+///   deferring forever (e.g. a remote MX with an expired certificate).
+/// * As an **effective per-domain level** returned by [`PolicyEngine`] (or
+///   set explicitly by an operator), `Encrypt`, `DaneOnly`, `MtaSts` and
+///   `Verify` are mandatory: TLS failure defers the message (bounded by the
+///   queue retry policy) and never falls back to plaintext.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TlsSecurityLevel {
     /// Plaintext only (never use STARTTLS).
     None,
-    /// Opportunistic STARTTLS; fall back to plaintext if unavailable.
+    /// Opportunistic STARTTLS; fall back to plaintext if unavailable or broken.
     May,
     /// Mandatory TLS encryption; certificate verification optional.
     Encrypt,
@@ -20,9 +35,37 @@ pub enum TlsSecurityLevel {
     /// Mandatory DANE-authenticated TLS.
     DaneOnly,
     /// MTA-STS enforced TLS with PKIX verification and MX pattern matching.
+    /// As a configured default this means "enforce MTA-STS where published,
+    /// opportunistic elsewhere", not "verify every MX".
     MtaSts,
     /// Mandatory PKIX-verified TLS.
     Verify,
+}
+
+impl TlsSecurityLevel {
+    /// Whether this (effective) level mandates TLS: a STARTTLS or
+    /// certificate failure must defer, never fall back to plaintext.
+    pub fn requires_tls(self) -> bool {
+        matches!(
+            self,
+            Self::Encrypt | Self::DaneOnly | Self::MtaSts | Self::Verify
+        )
+    }
+
+    /// Whether a STARTTLS handshake/certificate failure may be retried once
+    /// in plaintext (Postfix `may` semantics). Only the opportunistic
+    /// levels allow this; `None` never attempts TLS in the first place.
+    pub fn allows_plaintext_fallback(self) -> bool {
+        matches!(self, Self::May | Self::Dane)
+    }
+
+    /// Whether a configured default at this level should consult the
+    /// per-domain DANE/MTA-STS policy engine before delivery. Explicit
+    /// operator levels (`None`/`Encrypt`/`Verify`/`DaneOnly`) win as-is and
+    /// are never weakened (or upgraded) by a published policy.
+    pub fn consults_policy(self) -> bool {
+        matches!(self, Self::May | Self::Dane | Self::MtaSts)
+    }
 }
 
 /// Source that determined the effective TLS policy for a destination domain.
@@ -96,7 +139,7 @@ impl PolicyEngine {
     }
 
     /// Resolve the effective outbound TLS policy for `domain` and target `mx_host`.
-    pub async fn resolve<R: TlsPolicyResolver>(
+    pub async fn resolve<R: TlsPolicyResolver + ?Sized>(
         &self,
         resolver: &R,
         domain: &str,
@@ -165,32 +208,41 @@ impl PolicyEngine {
                     });
                 }
                 StsMode::Testing => {
-                    return Ok(EffectiveTlsPolicy {
-                        domain: domain_lc,
-                        level: TlsSecurityLevel::May,
-                        require_tls: false,
-                        verify_cert: false,
-                        source: TlsPolicySource::MtaSts(policy),
-                    });
+                    // Testing mode never enforces, but it must not weaken an
+                    // explicit stricter operator default either.
+                    if !self.default_level.requires_tls() {
+                        return Ok(EffectiveTlsPolicy {
+                            domain: domain_lc,
+                            level: TlsSecurityLevel::May,
+                            require_tls: false,
+                            verify_cert: false,
+                            source: TlsPolicySource::MtaSts(policy),
+                        });
+                    }
                 }
                 StsMode::None => {}
             }
         }
 
-        // 3. Fallback to default configured security level.
-        let (require_tls, verify_cert) = match self.default_level {
-            TlsSecurityLevel::None | TlsSecurityLevel::May | TlsSecurityLevel::Dane => {
-                (false, false)
+        // 3. No authenticated DANE and no MTA-STS enforce policy: fall back
+        // to the configured default. `MtaSts`/`Dane` as defaults mean
+        // "enforce where published" (handled above), so with nothing
+        // published the effective level is opportunistic `May` — an expired
+        // or broken remote certificate must not defer mail to a domain that
+        // never asked for enforcement.
+        let (level, require_tls, verify_cert) = match self.default_level {
+            TlsSecurityLevel::None => (TlsSecurityLevel::None, false, false),
+            TlsSecurityLevel::May | TlsSecurityLevel::Dane | TlsSecurityLevel::MtaSts => {
+                (TlsSecurityLevel::May, false, false)
             }
-            TlsSecurityLevel::Encrypt => (true, false),
-            TlsSecurityLevel::DaneOnly | TlsSecurityLevel::MtaSts | TlsSecurityLevel::Verify => {
-                (true, true)
-            }
+            TlsSecurityLevel::Encrypt => (TlsSecurityLevel::Encrypt, true, false),
+            TlsSecurityLevel::DaneOnly => (TlsSecurityLevel::DaneOnly, true, true),
+            TlsSecurityLevel::Verify => (TlsSecurityLevel::Verify, true, true),
         };
 
         Ok(EffectiveTlsPolicy {
             domain: domain_lc,
-            level: self.default_level,
+            level,
             require_tls,
             verify_cert,
             source: TlsPolicySource::Default,

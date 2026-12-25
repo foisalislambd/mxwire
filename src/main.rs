@@ -25,10 +25,10 @@ use mxwire::server::{
 };
 use mxwire::tls::{
     build_server_config_from_files, HickoryTlsPolicyResolver, MtaStsCache, MtaStsPolicy,
-    TlsPolicyResolver,
+    PolicyEngine, TlsPolicyResolver,
 };
 use tokio::sync::watch;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -276,27 +276,59 @@ fn build_local_domains(cfg: &MxwireConfig) -> Vec<String> {
     domains
 }
 
-/// Load the configured DKIM signer (Ed25519 base64 seed or PEM; RSA PEM).
+fn load_dkim_key(
+    algorithm: &str,
+    key: Option<&String>,
+    key_path: Option<&PathBuf>,
+    label: &str,
+) -> Result<DkimSigningKey> {
+    let raw_key = match (key, key_path) {
+        (Some(key), _) => key.clone(),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .with_context(|| format!("reading {label} DKIM key {}", path.display()))?,
+        (None, None) => bail!("[dkim] requires key_path or key for {label} key"),
+    };
+    match algorithm.to_ascii_lowercase().as_str() {
+        "ed25519" => Ok(DkimSigningKey::Ed25519(DkimKeyPair::from_key_material(
+            &raw_key,
+        )?)),
+        "rsa" => Ok(DkimSigningKey::Rsa(RsaDkimKeyPair::from_key_material(
+            &raw_key,
+        )?)),
+        other => bail!("unsupported DKIM algorithm '{other}' (expected ed25519 or rsa)"),
+    }
+}
+
+/// Load the configured DKIM signer (Ed25519 base64 seed or PEM; RSA PEM),
+/// including the optional second key for dual Ed25519 + RSA signing.
 fn load_dkim_signer(cfg: &MxwireConfig) -> Result<Option<Arc<DkimSigner>>> {
     let Some(dkim_cfg) = &cfg.dkim else {
         return Ok(None);
     };
-    let raw_key = match (&dkim_cfg.key, &dkim_cfg.key_path) {
-        (Some(key), _) => key.clone(),
-        (None, Some(path)) => std::fs::read_to_string(path)
-            .with_context(|| format!("reading DKIM key {}", path.display()))?,
-        (None, None) => bail!("[dkim] requires key_path or key"),
-    };
-    let signing_key = match dkim_cfg.algorithm.to_ascii_lowercase().as_str() {
-        "ed25519" => DkimSigningKey::Ed25519(DkimKeyPair::from_key_material(&raw_key)?),
-        "rsa" => DkimSigningKey::Rsa(RsaDkimKeyPair::from_key_material(&raw_key)?),
-        other => bail!("unsupported DKIM algorithm '{other}' (expected ed25519 or rsa)"),
-    };
-    Ok(Some(Arc::new(DkimSigner::new(
-        &dkim_cfg.domain,
-        &dkim_cfg.selector,
-        signing_key,
-    ))))
+    let signing_key = load_dkim_key(
+        &dkim_cfg.algorithm,
+        dkim_cfg.key.as_ref(),
+        dkim_cfg.key_path.as_ref(),
+        "primary",
+    )?;
+    let mut signer = DkimSigner::new(&dkim_cfg.domain, &dkim_cfg.selector, signing_key);
+    if let (Some(second_selector), Some(second_algorithm)) =
+        (&dkim_cfg.second_selector, &dkim_cfg.second_algorithm)
+    {
+        let second_key = load_dkim_key(
+            second_algorithm,
+            dkim_cfg.second_key.as_ref(),
+            dkim_cfg.second_key_path.as_ref(),
+            "second",
+        )?;
+        signer = signer.with_second_key(second_selector.clone(), second_key)?;
+    }
+    info!(
+        domain = %signer.domain,
+        identities = ?signer.identities(),
+        "DKIM signer loaded"
+    );
+    Ok(Some(Arc::new(signer)))
 }
 
 async fn run_serve(config_path: PathBuf) -> Result<()> {
@@ -412,6 +444,40 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
 
     if let Some(signer) = &dkim_signer {
         smtp_client = smtp_client.with_dkim_signer(Arc::clone(signer));
+    }
+
+    // Outbound TLS policy: opportunistic levels (may/dane/mta_sts) consult
+    // per-domain DANE/MTA-STS before direct-MX delivery, so `mta_sts` in
+    // config means "enforce where published, Postfix `may` elsewhere"
+    // instead of verifying every MX (an expired remote certificate used to
+    // defer mail to domains with no enforcement policy). A global
+    // relay_host bypasses recipient-domain policy: the smarthost's own TLS
+    // terms govern, as with sender-dependent relays.
+    if cfg.outbound.tls_level.consults_policy() && cfg.outbound.relay_host.is_none() {
+        match HickoryTlsPolicyResolver::from_system(Duration::from_secs(10), MtaStsCache::new()) {
+            Ok(resolver) => {
+                smtp_client = smtp_client.with_tls_policy(
+                    Arc::new(PolicyEngine::new(cfg.outbound.tls_level)),
+                    Arc::new(resolver),
+                );
+                info!(
+                    level = ?cfg.outbound.tls_level,
+                    "outbound TLS: opportunistic with per-domain DANE/MTA-STS enforcement"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not build TLS policy resolver; outbound TLS stays opportunistic without DANE/MTA-STS enforcement"
+                );
+            }
+        }
+    } else {
+        info!(
+            level = ?cfg.outbound.tls_level,
+            relay_host = cfg.outbound.relay_host.is_some(),
+            "outbound TLS: fixed configured level (no per-domain policy lookup)"
+        );
     }
 
     let mx_resolver: Arc<dyn MxResolver> = if let Some(relay) = &cfg.outbound.relay_host {

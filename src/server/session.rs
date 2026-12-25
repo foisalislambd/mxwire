@@ -1397,9 +1397,10 @@ where
     final_body.extend_from_slice(&body);
 
     // DKIM-sign authenticated submission at acceptance: covers local LMTP
-    // delivery and outbound relay with exactly one signature, already
-    // present in the queued copy. Unauthenticated inbound mail is never
-    // signed with our key.
+    // delivery and outbound relay with the configured signature(s) — both
+    // Ed25519 and RSA when dual signing is configured — already present in
+    // the queued copy. Unauthenticated inbound mail is never signed with
+    // our key.
     if ctx.auth_user.is_some() {
         let dkim = deps.dkim_signer.read().ok().and_then(|guard| guard.clone());
         if let Some(signer) = dkim {
