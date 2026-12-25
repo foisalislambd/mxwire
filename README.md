@@ -7,6 +7,20 @@
 
 **mxwire** is a fast, modern, async Rust SMTP Mail Transfer Agent (MTA) built with `#![forbid(unsafe_code)]`. It handles inbound MX reception, authenticated client submission, persistent disk-backed mail queuing with exponential backoff, outbound MX and LMTP delivery, DKIM signing (Ed25519 & RSA), and strict transport security via MTA-STS and DANE.
 
+**Replaces:** Postfix (and the submission/queue/DKIM-signing parts of a classic Mailcow-style stack).
+
+## Architecture
+
+```text
+                    ┌──────────────────────── mxwire ────────────────────────┐
+  Internet MX ──25─▶│ SMTP listener ─▶ mxshield scan ─▶ routing ─▶ LMTP ─────┼─▶ dovecrate
+  Mail clients ─587/465─▶ submission (AUTH+TLS) ─▶ DKIM sign ─▶ queue ───┼─▶ remote MX / relay
+                    │                    persistent disk queue + backoff     │
+  mailox panel ─────│ provisions mailboxes/aliases/app-passwords (PostgreSQL)│
+                    │ observability HTTP :8081  /healthz  /metrics           │
+                    └────────────────────────────────────────────────────────┘
+```
+
 ## Role in the mailox suite
 
 mxwire is the SMTP engine of [mailox](https://github.com/foisalislambd/mailox), a self-hosted mail server suite made of five focused Rust engines. mailox is the control plane (admin panel, webmail, provisioning, TLS); mxwire moves the mail. In a mailox deployment it:
@@ -151,6 +165,18 @@ mxwire dkim keygen --domain example.com --selector mail --alg ed25519
 # Validate a domain's MTA-STS policy (live DNS/HTTPS or local file)
 mxwire test-mta-sts --domain example.com
 ```
+
+## Security
+
+- `#![forbid(unsafe_code)]`; runs as an unprivileged user in Docker.
+- AUTH only over TLS by default; sender-login match prevents spoofing other local users.
+- MTA-STS + DANE verification on outbound delivery; DKIM signing of submission.
+- Rate limits and connection caps per IP/user; PROXY headers only accepted from `trusted_proxies`.
+- Keep port 8081 and the config file (database URL, relay passwords, DKIM key) private; config `0600`.
+
+## Documentation
+
+Full guides live in [`docs/`](docs/README.md): [installation](docs/installation.md) · [configuration reference](docs/configuration-reference.md) · [protocols & API reference](docs/protocols-or-api-reference.md) · [integration with mailox](docs/integration-with-mailox.md) · [operations](docs/operations.md) · [troubleshooting](docs/troubleshooting.md) · [AI agent guide](docs/ai-agent-guide.md).
 
 ## Development
 
