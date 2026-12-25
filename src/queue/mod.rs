@@ -163,12 +163,11 @@ mod tests {
 
         assert_eq!(store.flush_deferred().await.unwrap(), 1);
 
-        // Second attempt -> max_attempts=2 reached -> bounced + bounce handler invoked
+        // Second attempt -> max_attempts=2 reached -> bounced + bounce
+        // handler invoked, then removed so the queue shrinks.
         assert_eq!(sched.process_due_once().await.unwrap(), 1);
-        assert_eq!(
-            store.get_metadata(msg.id).await.unwrap().status,
-            QueueStatus::Bounced
-        );
+        assert!(store.get_metadata(msg.id).await.is_err());
+        assert_eq!(store.list().await.unwrap().len(), 0);
         assert_eq!(bounce_counter.bounces.load(Ordering::SeqCst), 1);
     }
 

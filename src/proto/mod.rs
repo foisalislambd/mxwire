@@ -240,10 +240,28 @@ mod tests {
             sm.handle_command(SmtpCommand::Data),
             TransitionAction::Reply(r) if r.code == 503
         ));
-        // Exceeding max_message_size across chunks must fail with 552
+        // Exceeding max_message_size across chunks still receives the
+        // chunk so the session can drain it before replying 552
+        // (replying here would desync: chunk bytes parsed as commands).
+        assert_eq!(
+            sm.handle_command(SmtpCommand::Bdat {
+                size: 100,
+                last: true
+            }),
+            TransitionAction::ReceiveBdat {
+                size: 100,
+                last: true
+            }
+        );
+        // Session rejects + resets via finish_data after draining.
+        assert!(sm.finish_data().is_some());
         assert!(matches!(
-            sm.handle_command(SmtpCommand::Bdat { size: 100, last: true }),
-            TransitionAction::Reply(r) if r.code == 552
+            sm.handle_command(SmtpCommand::parse("MAIL FROM:<a@b.com>").unwrap()),
+            TransitionAction::Reply(r) if r.code == 250
+        ));
+        assert!(matches!(
+            sm.handle_command(SmtpCommand::parse("RCPT TO:<c@d.com>").unwrap()),
+            TransitionAction::Reply(r) if r.code == 250
         ));
         // Within limit succeeds
         assert_eq!(

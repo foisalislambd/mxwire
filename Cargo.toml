@@ -1,6 +1,6 @@
 [package]
 name = "mxwire"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 rust-version = "1.88"
 description = "Memory-safe Rust SMTP MTA, submission server, DKIM signer, MTA-STS/DANE client, and disk queue"
