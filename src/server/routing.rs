@@ -122,6 +122,76 @@ impl VirtualRouter {
         table.catch_alls.insert(dom, normalized);
     }
 
+    /// Atomically replace the whole routing table (config reload without
+    /// restart). In-flight sessions keep resolving against either the old
+    /// or the new table, never a half-updated mix.
+    pub async fn replace_all(
+        &self,
+        virtual_domains: Vec<String>,
+        mailboxes: Vec<String>,
+        aliases: HashMap<String, Vec<String>>,
+        catch_alls: HashMap<String, Vec<String>>,
+    ) {
+        let mut table = RoutingTable::default();
+        for dom in virtual_domains {
+            table
+                .virtual_domains
+                .insert(dom.trim().trim_start_matches('@').to_ascii_lowercase());
+        }
+        for mb in mailboxes {
+            let addr = mb.trim().to_ascii_lowercase();
+            if let Some((_, dom)) = addr.split_once('@') {
+                table.virtual_domains.insert(dom.to_string());
+            }
+            table.mailboxes.insert(addr);
+        }
+        for (alias, targets) in aliases {
+            let key = alias.trim().to_ascii_lowercase();
+            if let Some((_, dom)) = key.split_once('@') {
+                table.virtual_domains.insert(dom.to_string());
+            }
+            table.aliases.insert(
+                key,
+                targets
+                    .into_iter()
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .collect(),
+            );
+        }
+        for (dom, targets) in catch_alls {
+            let dom = dom.trim().trim_start_matches('@').to_ascii_lowercase();
+            table.virtual_domains.insert(dom.clone());
+            table.catch_alls.insert(
+                dom,
+                targets
+                    .into_iter()
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .collect(),
+            );
+        }
+        *self.inner.write().await = table;
+    }
+
+    /// Current local/virtual domains (for sender-spoof policy).
+    pub async fn virtual_domains(&self) -> Vec<String> {
+        self.inner
+            .read()
+            .await
+            .virtual_domains
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `domain` is a local/virtual domain.
+    pub async fn is_local_domain(&self, domain: &str) -> bool {
+        self.inner
+            .read()
+            .await
+            .virtual_domains
+            .contains(&domain.trim().to_ascii_lowercase())
+    }
+
     /// Resolve a recipient address into local targets, outbound relay, or rejection.
     pub async fn resolve(&self, recipient: &str, authenticated: bool) -> RouteResolution {
         let rcpt = recipient.trim().to_ascii_lowercase();

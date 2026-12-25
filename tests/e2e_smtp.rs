@@ -83,6 +83,7 @@ async fn e2e_starttls_auth_plain_login_cram_md5_and_queueing() {
             mode: ListenerMode::StartTls,
             require_auth: true,
             require_tls_for_auth: Some(true),
+            proxy_protocol: false,
         },
         shutdown_rx,
     ));
@@ -237,6 +238,7 @@ async fn e2e_implicit_tls_smtps_465_submission() {
             mode: ListenerMode::ImplicitTls,
             require_auth: true,
             require_tls_for_auth: Some(true),
+            proxy_protocol: false,
         },
         shutdown_rx,
     ));
@@ -317,6 +319,7 @@ async fn e2e_message_filter_reject_add_header_and_mxshield_http_adapter() {
             mode: ListenerMode::Plain,
             require_auth: false,
             require_tls_for_auth: Some(false),
+            proxy_protocol: false,
         },
         shutdown_rx,
     ));
@@ -362,9 +365,23 @@ async fn e2e_message_filter_reject_add_header_and_mxshield_http_adapter() {
     let http_addr = http_listener.local_addr().unwrap();
     let mock_http = tokio::spawn(async move {
         let (mut sock, _) = http_listener.accept().await.unwrap();
-        let mut buf = [0u8; 4096];
-        let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
-        let json = r#"{"action":"quarantine","reason":"suspicious macro"}"#;
+        let mut buf = vec![0u8; 8192];
+        let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+            .await
+            .unwrap();
+        let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+        // Raw RFC 5322 contract: message body, not JSON; envelope in headers.
+        assert!(request.starts_with("post /v1/scan "), "{request}");
+        assert!(
+            request.contains("content-type: message/rfc822"),
+            "{request}"
+        );
+        assert!(request.contains("ip: 127.0.0.1"), "{request}");
+        assert!(request.contains("from: a@b.com"), "{request}");
+        assert!(request.contains("rcpt: c@d.com"), "{request}");
+        assert!(request.contains("subject: test\r\n\r\nhello"), "{request}");
+        assert!(!request.contains("raw_message_base64"), "{request}");
+        let json = r#"{"score":9.5,"action":"quarantine","symbols":[],"headers":[["X-MxShield-Score","9.50"]],"quarantine_reason":"suspicious macro","duration_ms":1}"#;
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
             json.len()
@@ -394,7 +411,8 @@ async fn e2e_message_filter_reject_add_header_and_mxshield_http_adapter() {
     assert_eq!(
         verdict,
         SpamVerdict::Quarantine {
-            reason: "suspicious macro".to_string()
+            reason: "suspicious macro".to_string(),
+            headers: vec![("X-MxShield-Score".to_string(), "9.50".to_string())]
         }
     );
     mock_http.await.unwrap();
@@ -418,6 +436,7 @@ async fn e2e_dkim_outbound_signing_ed25519_and_rsa_over_live_smtp() {
             mode: ListenerMode::Plain,
             require_auth: false,
             require_tls_for_auth: Some(false),
+            proxy_protocol: false,
         },
         shutdown_rx,
     ));
@@ -812,6 +831,7 @@ async fn e2e_chunking_bdat_binary_transfer() {
                     mode: ListenerMode::Plain,
                     require_auth: false,
                     require_tls_for_auth: Some(false),
+                    proxy_protocol: false,
                 },
                 rx,
             )
@@ -902,6 +922,7 @@ async fn e2e_pipelining_8bitmime_smtputf8_and_size() {
                     mode: ListenerMode::Plain,
                     require_auth: false,
                     require_tls_for_auth: Some(false),
+                    proxy_protocol: false,
                 },
                 rx,
             )
@@ -995,6 +1016,7 @@ async fn e2e_xoauth2_and_sender_login_mismatch() {
                     mode: ListenerMode::Plain,
                     require_auth: true,
                     require_tls_for_auth: Some(false),
+                    proxy_protocol: false,
                 },
                 rx,
             )
@@ -1087,6 +1109,7 @@ async fn e2e_postscreen_pregreet_and_greylisting() {
                     mode: ListenerMode::Plain,
                     require_auth: false,
                     require_tls_for_auth: Some(false),
+                    proxy_protocol: false,
                 },
                 rx,
             )
@@ -1226,6 +1249,7 @@ async fn e2e_milter_v6_addheader_and_reject() {
                     mode: ListenerMode::Plain,
                     require_auth: false,
                     require_tls_for_auth: Some(false),
+                    proxy_protocol: false,
                 },
                 rx,
             )

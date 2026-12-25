@@ -51,6 +51,19 @@ pub struct ServerSection {
     pub max_line_len: usize,
     #[serde(default)]
     pub bare_newline_policy: BareNewlinePolicy,
+    /// Authenticated users may only send as themselves or a configured
+    /// sender alias (Postfix `reject_sender_login_mismatch`). Default on.
+    #[serde(default = "default_true")]
+    pub enforce_sender_login_match: bool,
+    /// Reject unauthenticated MAIL FROM claiming a local/virtual domain.
+    /// Default on; disable only for trusted internal relays.
+    #[serde(default = "default_true")]
+    pub reject_unauthenticated_local_sender: bool,
+    /// Peers (IP or CIDR) allowed to send a PROXY-protocol header on
+    /// listeners with `proxy_protocol = true`, e.g. `["172.16.0.0/12"]`
+    /// for the Docker gateway. Empty = any peer (proxy-only listeners).
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 fn default_max_line_len() -> usize {
@@ -71,6 +84,9 @@ pub struct ListenerSection {
     pub require_auth: bool,
     #[serde(default)]
     pub require_tls_for_auth: Option<bool>,
+    /// Expect a HAProxy PROXY header (v1/v2) and use its source as client IP.
+    #[serde(default)]
+    pub proxy_protocol: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -135,6 +151,10 @@ pub struct RoutingSection {
     pub aliases: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub catch_alls: HashMap<String, Vec<String>>,
+    /// Extra MAIL FROM addresses per login: `"alice@example.com" = ["team@example.com"]`.
+    /// Targets of `[routing.aliases]` may also send as their alias automatically.
+    #[serde(default)]
+    pub sender_aliases: HashMap<String, Vec<String>>,
     #[serde(default = "default_true")]
     pub allow_authenticated_relay: bool,
 }
@@ -164,8 +184,13 @@ pub struct DkimSection {
     pub selector: String,
     /// `ed25519` or `rsa`.
     pub algorithm: String,
-    /// Path to key file (base64 seed for Ed25519, PKCS#8 PEM for RSA).
-    pub key_path: PathBuf,
+    /// Path to key file. Ed25519: base64 seed or PKCS#8 PEM.
+    /// RSA: PKCS#8 or PKCS#1 PEM.
+    #[serde(default)]
+    pub key_path: Option<PathBuf>,
+    /// Inline key material (same formats as `key_path`); takes precedence.
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -238,6 +263,18 @@ impl MxwireConfig {
         if self.outbound.ehlo_domain.trim().is_empty() {
             bail!("outbound.ehlo_domain must not be empty");
         }
+        for proxy in &self.server.trusted_proxies {
+            mxwire::server::TrustedProxy::parse(proxy).map_err(|e| anyhow::anyhow!(e))?;
+        }
+        if let Some(dkim) = &self.dkim {
+            if dkim.key_path.is_none() && dkim.key.is_none() {
+                bail!("[dkim] requires key_path or key");
+            }
+            match dkim.algorithm.to_ascii_lowercase().as_str() {
+                "ed25519" | "rsa" => {}
+                other => bail!("unsupported DKIM algorithm '{other}' (expected ed25519 or rsa)"),
+            }
+        }
         Ok(())
     }
 
@@ -265,6 +302,7 @@ impl MxwireConfig {
                 mode: l.mode,
                 require_auth: l.require_auth,
                 require_tls_for_auth: l.require_tls_for_auth,
+                proxy_protocol: l.proxy_protocol,
             })
             .collect()
     }

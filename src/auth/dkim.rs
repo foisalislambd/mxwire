@@ -29,6 +29,27 @@ impl Canonicalization {
     }
 }
 
+/// Decode the first PEM block in `pem` to DER bytes.
+fn decode_pem_block(pem: &str) -> Result<Vec<u8>, AuthError> {
+    let mut in_block = false;
+    let mut b64 = String::new();
+    for line in pem.lines() {
+        let line = line.trim();
+        if line.starts_with("-----BEGIN") {
+            in_block = true;
+        } else if line.starts_with("-----END") {
+            break;
+        } else if in_block && !line.contains(':') {
+            b64.push_str(line);
+        }
+    }
+    if b64.is_empty() {
+        return Err(AuthError::InvalidDkim("no PEM block found".to_string()));
+    }
+    B64.decode(&b64)
+        .map_err(|e| AuthError::InvalidDkim(format!("invalid PEM base64: {e}")))
+}
+
 /// Ed25519 DKIM key pair (RFC 8463 `ed25519-sha256`).
 #[derive(Debug, Clone)]
 pub struct DkimKeyPair {
@@ -43,16 +64,68 @@ impl DkimKeyPair {
     }
 
     /// Load a key pair from a base64-encoded 32-byte Ed25519 secret seed.
+    /// A base64-encoded PKCS#8 DER document is also accepted.
     pub fn from_secret_base64(secret_b64: &str) -> Result<Self, AuthError> {
         let bytes = B64
             .decode(secret_b64.trim())
             .map_err(|e| AuthError::InvalidDkim(format!("invalid base64 secret: {e}")))?;
-        let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-            AuthError::InvalidDkim("Ed25519 secret key must be exactly 32 bytes".to_string())
-        })?;
-        Ok(Self {
-            signing_key: SigningKey::from_bytes(&arr),
-        })
+        Self::from_seed_or_pkcs8_der(&bytes)
+    }
+
+    fn from_seed_or_pkcs8_der(bytes: &[u8]) -> Result<Self, AuthError> {
+        if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
+            return Ok(Self {
+                signing_key: SigningKey::from_bytes(&arr),
+            });
+        }
+        // PKCS#8 (RFC 8410): SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.101.112 },
+        // OCTET STRING { OCTET STRING seed } } — the seed is the trailing
+        // `04 20 <32 bytes>` and the Ed25519 OID must be present.
+        const ED25519_OID: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
+        let has_oid = bytes.windows(ED25519_OID.len()).any(|w| w == ED25519_OID);
+        if has_oid && bytes.len() >= 34 {
+            let tail = &bytes[bytes.len() - 34..];
+            if tail[0] == 0x04 && tail[1] == 0x20 {
+                let arr: [u8; 32] = tail[2..].try_into().expect("32-byte tail");
+                return Ok(Self {
+                    signing_key: SigningKey::from_bytes(&arr),
+                });
+            }
+        }
+        Err(AuthError::InvalidDkim(
+            "Ed25519 secret key must be a 32-byte seed or PKCS#8 document".to_string(),
+        ))
+    }
+
+    /// Load a key pair from a PKCS#8 PEM document (`BEGIN PRIVATE KEY`),
+    /// as produced by OpenSSL / most control panels.
+    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, AuthError> {
+        let der = decode_pem_block(pem)?;
+        Self::from_seed_or_pkcs8_der(&der)
+    }
+
+    /// Load from whatever a key file contains: PKCS#8 PEM or a bare
+    /// base64 seed (the format `mxwire dkim keygen` prints).
+    pub fn from_key_material(material: &str) -> Result<Self, AuthError> {
+        if material.contains("-----BEGIN") {
+            Self::from_pkcs8_pem(material)
+        } else {
+            Self::from_secret_base64(material)
+        }
+    }
+
+    /// Export the private key as PKCS#8 PEM.
+    pub fn to_pkcs8_pem(&self) -> String {
+        // RFC 8410 PKCS#8 prefix for Ed25519, then OCTET STRING wrapping the seed.
+        let mut der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        der.extend_from_slice(&self.signing_key.to_bytes());
+        format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            B64.encode(der)
+        )
     }
 
     pub fn secret_base64(&self) -> String {
@@ -88,6 +161,18 @@ impl RsaDkimKeyPair {
         let private_key = RsaPrivateKey::from_pkcs8_pem(pem)
             .map_err(|e| AuthError::InvalidDkim(format!("invalid RSA PKCS#8 PEM: {e}")))?;
         Ok(Self { private_key })
+    }
+
+    /// Load an RSA private key from PKCS#8 or PKCS#1 (`BEGIN RSA PRIVATE KEY`) PEM.
+    pub fn from_key_material(material: &str) -> Result<Self, AuthError> {
+        use rsa::pkcs1::DecodeRsaPrivateKey;
+        if material.contains("BEGIN RSA PRIVATE KEY") {
+            let private_key = RsaPrivateKey::from_pkcs1_pem(material)
+                .map_err(|e| AuthError::InvalidDkim(format!("invalid RSA PKCS#1 PEM: {e}")))?;
+            Ok(Self { private_key })
+        } else {
+            Self::from_pkcs8_pem(material)
+        }
     }
 
     /// Export the private key as PKCS#8 PEM.
@@ -239,6 +324,29 @@ impl DkimSigner {
         };
 
         Ok(format!("DKIM-Signature: {dkim_value_without_b}{sig_b64}"))
+    }
+
+    /// Whether this signer should sign mail from `sender` (exact domain or subdomain).
+    pub fn covers_sender(&self, sender: &str) -> bool {
+        let Some((_, domain)) = sender.rsplit_once('@') else {
+            return false;
+        };
+        let domain = domain.trim().trim_end_matches('>').to_ascii_lowercase();
+        domain == self.domain || domain.ends_with(&format!(".{}", self.domain))
+    }
+
+    /// Whether `raw_message` already carries a `DKIM-Signature` for this domain+selector.
+    pub fn already_signed(&self, raw_message: &[u8]) -> bool {
+        let (headers_raw, _) = split_headers_and_body(raw_message);
+        parse_headers(headers_raw).iter().any(|(name, value)| {
+            if !name.eq_ignore_ascii_case("dkim-signature") {
+                return false;
+            }
+            let tags = parse_tag_list(value);
+            tags.get("d")
+                .is_some_and(|d| d.eq_ignore_ascii_case(&self.domain))
+                && tags.get("s").is_some_and(|s| s == &self.selector)
+        })
     }
 
     /// Sign `raw_message` and return a new buffer with the `DKIM-Signature` header prepended.

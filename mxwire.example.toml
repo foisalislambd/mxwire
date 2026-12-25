@@ -8,6 +8,12 @@ session_timeout_secs = 300
 command_timeout_secs = 60
 max_line_len = 16384
 bare_newline_policy = "reject"
+# Authenticated users may only send as themselves or a configured sender
+# alias; unauthenticated mail claiming a local domain is rejected.
+enforce_sender_login_match = true
+reject_unauthenticated_local_sender = true
+# Peers allowed to send PROXY-protocol headers (Docker gateway range):
+# trusted_proxies = ["172.16.0.0/12"]
 
 [tls]
 cert_path = "/etc/mxwire/tls/fullchain.pem"
@@ -19,6 +25,9 @@ bind = "0.0.0.0:25"
 mode = "start_tls"
 require_auth = false
 require_tls_for_auth = true
+# Set true only behind a proxy that sends PROXY v1/v2 headers (real client
+# IP for Received/rate-limit/greylist/mxshield); see trusted_proxies above.
+# proxy_protocol = true
 
 # Port 587 — Authenticated Submission (AUTH enforced over STARTTLS)
 [[listeners]]
@@ -79,14 +88,21 @@ tls_level = "mta_sts"
 # "team@example.com" = ["alice@example.com", "bob@example.com"]
 # [routing.catch_alls]
 # "example.com" = ["alice@example.com"]
+# Extra MAIL FROM addresses per login (alias targets may send as the alias
+# automatically). Routing/sender-alias/DKIM changes reload on SIGHUP.
+# [routing.sender_aliases]
+# "alice@example.com" = ["support@example.com"]
 
-# Optional mxshield anti-spam HTTP filter hook:
+# Optional mxshield anti-spam filter: raw RFC 5322 POST to <base_url>/v1/scan
+# with Ip/From/Rcpt/Helo/User headers; verdict action drives
+# accept/add-header/quarantine/tempfail/reject.
 # [mxshield]
-# base_url = "http://127.0.0.1:8081"
+# base_url = "http://127.0.0.1:11333"
 # timeout_secs = 10
 # fail_open = true
 
-# Optional outbound DKIM signing (ed25519 or rsa):
+# Optional DKIM signing of authenticated submission (local + relay).
+# Ed25519 key file: base64 seed or PKCS#8 PEM. RSA: PKCS#8/PKCS#1 PEM.
 # [dkim]
 # domain = "example.com"
 # selector = "mail"
