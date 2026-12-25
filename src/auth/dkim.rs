@@ -1,13 +1,12 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::rngs::OsRng;
 use rsa::pkcs1v15::{SigningKey as RsaSigningKey, VerifyingKey as RsaVerifyingKey};
 use rsa::pkcs8::{
     DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding,
 };
 use rsa::signature::{RandomizedSigner, SignatureEncoding};
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -59,7 +58,7 @@ pub struct DkimKeyPair {
 impl DkimKeyPair {
     /// Generate a fresh Ed25519 DKIM key pair.
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rsa::rand_core::UnwrapErr(getrandom::SysRng));
         Self { signing_key }
     }
 
@@ -73,6 +72,7 @@ impl DkimKeyPair {
     }
 
     fn from_seed_or_pkcs8_der(bytes: &[u8]) -> Result<Self, AuthError> {
+        const ED25519_OID: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
         if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
             return Ok(Self {
                 signing_key: SigningKey::from_bytes(&arr),
@@ -81,7 +81,6 @@ impl DkimKeyPair {
         // PKCS#8 (RFC 8410): SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.101.112 },
         // OCTET STRING { OCTET STRING seed } } — the seed is the trailing
         // `04 20 <32 bytes>` and the Ed25519 OID must be present.
-        const ED25519_OID: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
         let has_oid = bytes.windows(ED25519_OID.len()).any(|w| w == ED25519_OID);
         if has_oid && bytes.len() >= 34 {
             let tail = &bytes[bytes.len() - 34..];
@@ -145,20 +144,20 @@ impl DkimKeyPair {
 /// RSA-SHA256 DKIM key pair (RFC 6376 `rsa-sha256`).
 #[derive(Debug, Clone)]
 pub struct RsaDkimKeyPair {
-    private_key: RsaPrivateKey,
+    private_key: PrivateKey,
 }
 
 impl RsaDkimKeyPair {
     /// Generate a fresh RSA DKIM key pair (recommended 2048 bits for production).
     pub fn generate(bits: usize) -> Result<Self, AuthError> {
-        let private_key = RsaPrivateKey::new(&mut OsRng, bits)
+        let private_key = PrivateKey::new(&mut getrandom::SysRng, bits)
             .map_err(|e| AuthError::InvalidDkim(format!("RSA keygen failed: {e}")))?;
         Ok(Self { private_key })
     }
 
     /// Load an RSA private key from PKCS#8 PEM.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, AuthError> {
-        let private_key = RsaPrivateKey::from_pkcs8_pem(pem)
+        let private_key = PrivateKey::from_pkcs8_pem(pem)
             .map_err(|e| AuthError::InvalidDkim(format!("invalid RSA PKCS#8 PEM: {e}")))?;
         Ok(Self { private_key })
     }
@@ -167,7 +166,7 @@ impl RsaDkimKeyPair {
     pub fn from_key_material(material: &str) -> Result<Self, AuthError> {
         use rsa::pkcs1::DecodeRsaPrivateKey;
         if material.contains("BEGIN RSA PRIVATE KEY") {
-            let private_key = RsaPrivateKey::from_pkcs1_pem(material)
+            let private_key = PrivateKey::from_pkcs1_pem(material)
                 .map_err(|e| AuthError::InvalidDkim(format!("invalid RSA PKCS#1 PEM: {e}")))?;
             Ok(Self { private_key })
         } else {
@@ -317,8 +316,11 @@ impl DkimSigner {
             }
             DkimSigningKey::Rsa(kp) => {
                 // RFC 6376 §3.3.2: RSASSA-PKCS1-v1_5 with SHA-256 over the canonicalized header input.
-                let signing_key = RsaSigningKey::<Sha256>::new(kp.private_key.clone());
-                let sig = signing_key.sign_with_rng(&mut OsRng, &signing_input);
+                let signing_key = RsaSigningKey::<rsa::sha2::Sha256>::new(kp.private_key.clone());
+                let sig = signing_key.sign_with_rng(
+                    &mut rsa::rand_core::UnwrapErr(getrandom::SysRng),
+                    &signing_input,
+                );
                 B64.encode(sig.to_bytes())
             }
         };
@@ -467,10 +469,10 @@ pub async fn verify_dkim<R: DnsResolver>(resolver: &R, raw_message: &[u8]) -> Dk
             }
         }
         "rsa-sha256" => {
-            let Ok(pub_key) = RsaPublicKey::from_public_key_der(&pk_bytes) else {
+            let Ok(pub_key) = PublicKey::from_public_key_der(&pk_bytes) else {
                 return DkimResult::PermError("malformed RSA SPKI public key".to_string());
             };
-            let verifying_key = RsaVerifyingKey::<Sha256>::new(pub_key);
+            let verifying_key = RsaVerifyingKey::<rsa::sha2::Sha256>::new(pub_key);
             let Ok(sig) = rsa::pkcs1v15::Signature::try_from(sig_bytes.as_slice()) else {
                 return DkimResult::Fail {
                     reason: "invalid RSA signature length".to_string(),

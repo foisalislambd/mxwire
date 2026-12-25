@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::rr::RData;
+use hickory_resolver::{Resolver, TokioResolver};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -38,7 +40,7 @@ pub trait MxResolver: Send + Sync {
 /// and RFC 5321 §5.1 implicit A/AAAA fallback when no MX records exist.
 #[derive(Clone)]
 pub struct HickoryMxResolver {
-    resolver: Arc<TokioAsyncResolver>,
+    resolver: Arc<TokioResolver>,
     default_port: u16,
 }
 
@@ -53,9 +55,17 @@ impl std::fmt::Debug for HickoryMxResolver {
 impl HickoryMxResolver {
     /// Create a resolver using system DNS configuration, falling back to Hickory defaults.
     pub fn from_system(default_port: u16) -> Self {
-        let resolver = TokioAsyncResolver::tokio_from_system_conf().unwrap_or_else(|_| {
-            TokioAsyncResolver::tokio(ResolverConfig::default(), ResolverOpts::default())
-        });
+        let resolver = TokioResolver::builder_tokio()
+            .and_then(hickory_resolver::ResolverBuilder::build)
+            .unwrap_or_else(|_| {
+                Resolver::builder_with_config(
+                    ResolverConfig::default(),
+                    TokioRuntimeProvider::default(),
+                )
+                .with_options(ResolverOpts::default())
+                .build()
+                .expect("default resolver config is valid")
+            });
         Self {
             resolver: Arc::new(resolver),
             default_port,
@@ -73,14 +83,19 @@ impl MxResolver for HickoryMxResolver {
 
         if let Ok(lookup) = self.resolver.mx_lookup(format!("{dom}.")).await {
             let mut targets: Vec<MxTarget> = lookup
+                .answers()
                 .iter()
+                .filter_map(|record| match &record.data {
+                    RData::MX(mx) => Some(mx),
+                    _ => None,
+                })
                 .filter_map(|mx| {
-                    let host = mx.exchange().to_utf8().trim_end_matches('.').to_string();
+                    let host = mx.exchange.to_utf8().trim_end_matches('.').to_string();
                     // RFC 7505 null MX ("0 .") means domain does not accept email.
                     if host.is_empty() {
                         None
                     } else {
-                        Some(MxTarget::new(host, mx.preference(), self.default_port))
+                        Some(MxTarget::new(host, mx.preference, self.default_port))
                     }
                 })
                 .collect();

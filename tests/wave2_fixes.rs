@@ -66,15 +66,16 @@ async fn dkim_pem_and_seed_load_same_key_and_verify() {
     dns.add_txt("mail._domainkey.example.com", key.dns_txt_record())
         .await;
     let signer = DkimSigner::new("example.com", "mail", pem_key);
-    let signed = signer
+    let signed_message = signer
         .sign_message(b"From: alice@example.com\r\nTo: bob@example.org\r\nSubject: Hi\r\nDate: Fri, 25 Dec 2026 10:00:00 +0600\r\nMessage-ID: <1@example.com>\r\n\r\nhello\r\n")
         .unwrap();
-    assert!(String::from_utf8_lossy(&signed).starts_with("DKIM-Signature: v=1; a=ed25519-sha256;"));
+    assert!(String::from_utf8_lossy(&signed_message)
+        .starts_with("DKIM-Signature: v=1; a=ed25519-sha256;"));
     assert!(matches!(
-        verify_dkim(&dns, &signed).await,
+        verify_dkim(&dns, &signed_message).await,
         DkimResult::Pass { .. }
     ));
-    assert!(signer.already_signed(&signed));
+    assert!(signer.already_signed(&signed_message));
     assert!(signer.covers_sender("alice@example.com"));
     assert!(signer.covers_sender("alice@sub.example.com"));
     assert!(!signer.covers_sender("alice@other.org"));

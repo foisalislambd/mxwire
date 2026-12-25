@@ -95,7 +95,7 @@ pub async fn handle_connection(
             None
         };
         if let Some(ip) = parsed {
-            client_ip = ip
+            client_ip = ip;
         } else {
             warn!(%peer_ip, trusted, "missing/invalid PROXY header on proxy listener");
             let reply = SmtpReply::perm_fail(
