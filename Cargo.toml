@@ -12,6 +12,7 @@ keywords = ["smtp", "mta", "email", "mta-sts", "dane"]
 categories = ["network-programming", "email"]
 exclude = [
     "target/*",
+    "dist/*",
     ".github/*",
     "Dockerfile",
 ]
