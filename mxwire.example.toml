@@ -57,7 +57,20 @@ max_attempts = 20
 ehlo_domain = "mail.example.com"
 connect_timeout_secs = 30
 command_timeout_secs = 60
-tls_level = "mta_sts"
+# Outbound TLS (Postfix smtp_tls_security_level semantics):
+#   "may"      opportunistic STARTTLS; on handshake/cert failure retry
+#              once in plaintext instead of deferring.
+#   "dane" / "mta_sts"
+#              same opportunistic baseline, plus per-domain DANE TLSA /
+#              MTA-STS lookup: domains publishing authenticated TLSA or
+#              MTA-STS mode=enforce get mandatory verified TLS (no
+#              plaintext fallback); all other domains stay "may".
+#   "encrypt"  mandatory TLS encryption, certificate unverified.
+#   "verify"   mandatory PKIX-verified TLS for every MX.
+#   "dane_only" mandatory DANE-authenticated TLS.
+#   "none"     plaintext only.
+# Explicit encrypt/verify/dane_only/none are never weakened by policy.
+tls_level = "may"
 # Optional global smarthost:
 # relay_host = "smtp.relay.example.net:587"
 
@@ -103,11 +116,17 @@ tls_level = "mta_sts"
 
 # Optional DKIM signing of authenticated submission (local + relay).
 # Ed25519 key file: base64 seed or PKCS#8 PEM. RSA: PKCS#8/PKCS#1 PEM.
+# Dual signing: add the second_* key and every message gets both
+# signatures (conventionally Ed25519 "mailox" + RSA "mailox-rsa", each
+# with its own DNS TXT record at <selector>._domainkey.<domain>).
 # [dkim]
 # domain = "example.com"
-# selector = "mail"
+# selector = "mailox"
 # algorithm = "ed25519"
-# key_path = "/etc/mxwire/dkim/mail.key"
+# key_path = "/etc/mxwire/dkim/example.com.mailox.key"
+# second_selector = "mailox-rsa"
+# second_algorithm = "rsa"
+# second_key_path = "/etc/mxwire/dkim/example.com.mailox-rsa.key"
 
 [rate_limit]
 window_secs = 60

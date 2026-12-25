@@ -253,7 +253,7 @@ pub fn verify_dane_chain(
 }
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>, TlsError> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(TlsError::InvalidTlsaRecord(
             "odd-length hex certificate association data".to_string(),
         ));

@@ -191,6 +191,21 @@ pub struct DkimSection {
     /// Inline key material (same formats as `key_path`); takes precedence.
     #[serde(default)]
     pub key: Option<String>,
+    /// Optional second signing key for dual signing (conventionally RSA
+    /// selector `mailox-rsa` alongside Ed25519 selector `mailox`).
+    /// All-or-nothing: `second_selector`, `second_algorithm` and one of
+    /// `second_key_path`/`second_key` must be set together.
+    #[serde(default)]
+    pub second_selector: Option<String>,
+    /// `ed25519` or `rsa` for the second key.
+    #[serde(default)]
+    pub second_algorithm: Option<String>,
+    /// Path to the second key file (same formats as `key_path`).
+    #[serde(default)]
+    pub second_key_path: Option<PathBuf>,
+    /// Inline second key material; takes precedence over `second_key_path`.
+    #[serde(default)]
+    pub second_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -274,6 +289,32 @@ impl MxwireConfig {
                 "ed25519" | "rsa" => {}
                 other => bail!("unsupported DKIM algorithm '{other}' (expected ed25519 or rsa)"),
             }
+            let second_parts = [
+                dkim.second_selector.is_some(),
+                dkim.second_algorithm.is_some(),
+                dkim.second_key_path.is_some() || dkim.second_key.is_some(),
+            ];
+            if second_parts.iter().any(|p| *p) && !second_parts.iter().all(|p| *p) {
+                bail!(
+                    "[dkim] dual signing requires second_selector, second_algorithm and second_key_path (or second_key) together"
+                );
+            }
+            if let (Some(second_selector), Some(second_algorithm)) =
+                (&dkim.second_selector, &dkim.second_algorithm)
+            {
+                if second_selector.trim().is_empty() {
+                    bail!("[dkim] second_selector must not be empty");
+                }
+                if second_selector == &dkim.selector {
+                    bail!("[dkim] second_selector must differ from selector");
+                }
+                match second_algorithm.to_ascii_lowercase().as_str() {
+                    "ed25519" | "rsa" => {}
+                    other => bail!(
+                        "unsupported DKIM second_algorithm '{other}' (expected ed25519 or rsa)"
+                    ),
+                }
+            }
         }
         Ok(())
     }
@@ -323,5 +364,119 @@ impl MxwireConfig {
             max_messages_per_ip: r.max_messages_per_ip,
             max_messages_per_user: r.max_messages_per_user,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(dkim_toml: &str) -> Result<MxwireConfig> {
+        let raw = format!(
+            r#"
+[server]
+hostname = "mail.example.com"
+max_message_size = 26214400
+max_recipients = 100
+max_connections = 512
+max_connections_per_ip = 32
+session_timeout_secs = 300
+command_timeout_secs = 60
+
+[[listeners]]
+bind = "127.0.0.1:2525"
+mode = "plain"
+
+[queue]
+data_dir = "./var/queue"
+poll_interval_secs = 5
+max_concurrency = 16
+initial_retry_secs = 60
+max_retry_secs = 3600
+backoff_multiplier = 2.0
+max_age_secs = 432000
+max_attempts = 20
+
+[outbound]
+ehlo_domain = "mail.example.com"
+connect_timeout_secs = 30
+command_timeout_secs = 60
+tls_level = "may"
+
+{dkim_toml}
+"#
+        );
+        let cfg: MxwireConfig = toml::from_str(&raw)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    #[test]
+    fn dual_dkim_config_parses() {
+        let cfg = parse(
+            r#"
+[dkim]
+domain = "example.com"
+selector = "mailox"
+algorithm = "ed25519"
+key_path = "/etc/mxwire/dkim/example.com.mailox.key"
+second_selector = "mailox-rsa"
+second_algorithm = "rsa"
+second_key_path = "/etc/mxwire/dkim/example.com.mailox-rsa.key"
+"#,
+        )
+        .unwrap();
+        let dkim = cfg.dkim.unwrap();
+        assert_eq!(dkim.second_selector.as_deref(), Some("mailox-rsa"));
+        assert_eq!(dkim.second_algorithm.as_deref(), Some("rsa"));
+    }
+
+    #[test]
+    fn single_dkim_config_still_parses() {
+        let cfg = parse(
+            r#"
+[dkim]
+domain = "example.com"
+selector = "mailox"
+algorithm = "ed25519"
+key_path = "/etc/mxwire/dkim/example.com.mailox.key"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.dkim.unwrap().second_selector.is_none());
+    }
+
+    #[test]
+    fn partial_second_dkim_config_rejected() {
+        let err = parse(
+            r#"
+[dkim]
+domain = "example.com"
+selector = "mailox"
+algorithm = "ed25519"
+key_path = "/etc/mxwire/dkim/example.com.mailox.key"
+second_selector = "mailox-rsa"
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("dual signing"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_dkim_selector_rejected() {
+        let err = parse(
+            r#"
+[dkim]
+domain = "example.com"
+selector = "mailox"
+algorithm = "ed25519"
+key_path = "/etc/mxwire/dkim/example.com.mailox.key"
+second_selector = "mailox"
+second_algorithm = "rsa"
+second_key_path = "/etc/mxwire/dkim/example.com.mailox-rsa.key"
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must differ"), "{err}");
     }
 }
