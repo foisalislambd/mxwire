@@ -372,17 +372,11 @@ impl SmtpStateMachine {
                         "Need RCPT command before BDAT",
                     ));
                 }
+                // Oversize chunks still transition to ReceiveBdat: the
+                // client is about to send the chunk bytes, so replying
+                // 552 here would desync the session (chunk parsed as
+                // commands). The session drains the chunk, then 552s.
                 let new_total = self.bdat_bytes_received.saturating_add(size);
-                if new_total > self.config.max_message_size {
-                    return TransitionAction::Reply(SmtpReply::perm_fail(
-                        552,
-                        EnhancedStatusCode(5, 3, 4),
-                        format!(
-                            "Message size {new_total} exceeds fixed maximum {}",
-                            self.config.max_message_size
-                        ),
-                    ));
-                }
                 self.bdat_bytes_received = new_total;
                 self.state = SessionState::Bdat;
                 TransitionAction::ReceiveBdat { size, last }

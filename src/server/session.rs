@@ -1108,6 +1108,7 @@ where
     let max_size = usize::try_from(deps.server_config.max_message_size).unwrap_or(usize::MAX);
     let mut body = Vec::new();
     let mut oversized = false;
+    let mut bare_newline_reject = false;
 
     loop {
         let mut line_buf = match read_bounded_line(reader, max_line, cmd_timeout).await {
@@ -1134,28 +1135,19 @@ where
             Err(ReadLineError::Io(e)) => return Err(e),
         };
 
-        // CVE-2023-51764 SMTP smuggling protection in DATA phase
+        // CVE-2023-51764 SMTP smuggling protection in DATA phase.
+        // Reject must NOT abort mid-DATA: the client is still sending, so
+        // closing the socket here turns the reply into a connection reset
+        // and the sender sees a dropped connection with no SMTP error
+        // (this is how an oversize LF-only message lost its 552). Drain
+        // to the terminating dot, then reply once below.
         if has_bare_newline(&line_buf) {
             match deps.server_config.bare_newline_policy {
                 BareNewlinePolicy::Reject => {
-                    deps.metrics.inc_smuggling_rejections();
-                    deps.metrics.inc_messages_rejected();
-                    let _ = sm.finish_data();
-                    resolved_recipients.clear();
-                    let _ = write_reply(
-                        reader.get_mut(),
-                        &SmtpReply::perm_fail(
-                            550,
-                            EnhancedStatusCode(5, 5, 0),
-                            SMUGGLING_REJECT_MSG,
-                        ),
-                        cmd_timeout,
-                    )
-                    .await;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        SMUGGLING_REJECT_MSG,
-                    ));
+                    if !bare_newline_reject {
+                        bare_newline_reject = true;
+                        deps.metrics.inc_smuggling_rejections();
+                    }
                 }
                 BareNewlinePolicy::Normalize => {
                     line_buf = normalize_line_endings(&line_buf);
@@ -1201,6 +1193,17 @@ where
         .await;
     }
 
+    if bare_newline_reject {
+        deps.metrics.inc_messages_rejected();
+        resolved_recipients.clear();
+        return write_reply(
+            reader.get_mut(),
+            &SmtpReply::perm_fail(550, EnhancedStatusCode(5, 5, 0), SMUGGLING_REJECT_MSG),
+            cmd_timeout,
+        )
+        .await;
+    }
+
     deliver_received_message(
         reader,
         peer_ip,
@@ -1238,7 +1241,39 @@ where
         let _ = sm.finish_data();
         resolved_recipients.clear();
         bdat_buf.clear();
-        let _ = write_reply(
+        // Drain the declared chunk before replying: replying/closing while
+        // the client is still sending the chunk loses the 552 in a reset.
+        // Absurd declarations (far beyond any legitimate oversize) are not
+        // drained; the 552 is sent and the connection closed instead.
+        let drain_cap = max_size.saturating_mul(4).max(1024 * 1024);
+        if chunk_len > drain_cap {
+            let _ = write_reply(
+                reader.get_mut(),
+                &SmtpReply::perm_fail(
+                    552,
+                    EnhancedStatusCode(5, 3, 4),
+                    "Message size exceeds fixed maximum message size",
+                ),
+                cmd_timeout,
+            )
+            .await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "BDAT chunk exceeds max_message_size",
+            ));
+        }
+        let mut remaining = chunk_len;
+        let mut scratch = [0u8; 8192];
+        while remaining > 0 {
+            let want = remaining.min(scratch.len());
+            timeout(cmd_timeout, reader.read_exact(&mut scratch[..want]))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "BDAT drain timeout")
+                })??;
+            remaining -= want;
+        }
+        return write_reply(
             reader.get_mut(),
             &SmtpReply::perm_fail(
                 552,
@@ -1248,10 +1283,6 @@ where
             cmd_timeout,
         )
         .await;
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "BDAT chunk exceeds max_message_size",
-        ));
     }
     if chunk_len > 0 {
         let mut chunk = vec![0u8; chunk_len];

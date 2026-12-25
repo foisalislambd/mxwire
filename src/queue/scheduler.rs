@@ -7,7 +7,7 @@ use chrono::Utc;
 use tokio::sync::{watch, Semaphore};
 use tracing::{error, info, warn};
 
-use crate::queue::{QueueError, QueueStore, QueuedMessage, RetryPolicy};
+use crate::queue::{QueueError, QueueStatus, QueueStore, QueuedMessage, RetryPolicy};
 
 /// Outcome returned by a `DeliveryHandler` for a single delivery attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,11 +161,20 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
                         if let Ok(delivered) = store.mark_delivered(id).await {
                             bounce_handler.on_delivered(&delivered).await;
                         }
+                        // Terminal state: remove from the queue so the
+                        // queue shrinks after delivery instead of listing
+                        // delivered mail forever.
+                        if let Err(e) = store.delete(id).await {
+                            warn!(queue_id = %id, error = %e, "failed to remove delivered message from queue");
+                        }
                     }
                     DeliveryOutcome::PermanentFailure(reason) => {
                         warn!(queue_id = %id, %reason, "permanent delivery failure; bouncing");
                         if let Ok(bounced) = store.mark_bounced(id, reason.clone()).await {
                             bounce_handler.on_bounce(&bounced, &reason).await;
+                        }
+                        if let Err(e) = store.delete(id).await {
+                            warn!(queue_id = %id, error = %e, "failed to remove bounced message from queue");
                         }
                     }
                     DeliveryOutcome::TransientFailure(reason) => {
@@ -179,6 +188,9 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
                             );
                             if let Ok(bounced) = store.mark_bounced(id, reason.clone()).await {
                                 bounce_handler.on_bounce(&bounced, &reason).await;
+                            }
+                            if let Err(e) = store.delete(id).await {
+                                warn!(queue_id = %id, error = %e, "failed to remove bounced message from queue");
                             }
                         } else {
                             let delay = policy.next_delay(in_flight.attempts);
@@ -213,6 +225,21 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
 
     /// Run the scheduler loop until `shutdown` signals `true`.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<(), QueueError> {
+        // Purge terminal leftovers from before delivered/bounced cleanup
+        // existed, so upgraded queues shrink instead of listing history.
+        let mut purged = 0usize;
+        if let Ok(items) = self.store.list().await {
+            for item in items {
+                if matches!(item.status, QueueStatus::Delivered | QueueStatus::Bounced)
+                    && self.store.delete(item.id).await.is_ok()
+                {
+                    purged += 1;
+                }
+            }
+        }
+        if purged > 0 {
+            info!(purged, "purged delivered/bounced queue leftovers");
+        }
         let recovered = self.store.recover_in_flight().await?;
         if recovered > 0 {
             info!(

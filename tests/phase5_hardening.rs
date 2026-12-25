@@ -64,10 +64,13 @@ async fn e2e_smtp_smuggling_rejects_bare_lf_cr_and_allows_valid_crlf() {
     let (addr, tx, handle) = spawn_plain_server(Arc::clone(&server), false).await;
 
     // 1. Smuggled payloads in DATA phase: \n.\n, \r.\n, \n.\r\n
+    // Each payload ends with the real DATA terminator: the server drains
+    // to the dot before rejecting, so the 550 is reliably delivered
+    // instead of being lost in a mid-DATA connection reset.
     let smuggling_payloads: &[&[u8]] = &[
-        b"Subject: Smuggle1\r\n\r\nhello\n.\nMAIL FROM:<spoof@evil.test>\r\n",
-        b"Subject: Smuggle2\r\n\r\nhello\r.\nMAIL FROM:<spoof@evil.test>\r\n",
-        b"Subject: Smuggle3\r\n\r\nhello\n.\r\nMAIL FROM:<spoof@evil.test>\r\n",
+        b"Subject: Smuggle1\r\n\r\nhello\n.\nMAIL FROM:<spoof@evil.test>\r\n.\r\n",
+        b"Subject: Smuggle2\r\n\r\nhello\r.\nMAIL FROM:<spoof@evil.test>\r\n.\r\n",
+        b"Subject: Smuggle3\r\n\r\nhello\n.\r\nMAIL FROM:<spoof@evil.test>\r\n.\r\n",
     ];
 
     for payload in smuggling_payloads {
@@ -447,13 +450,21 @@ async fn e2e_adversarial_oversized_nul_truncated_bdat_auth_pipeline() {
         assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
         assert!(read_smtp_reply(&mut reader).await.starts_with("501"));
 
-        // Oversized BDAT exceeding max_message_size (1024)
+        // Oversized BDAT exceeding max_message_size (1024): chunk is
+        // drained first, then 552, session stays in sync.
         reader
             .get_mut()
             .write_all(b"BDAT 50000 LAST\r\n")
             .await
             .unwrap();
+        reader
+            .get_mut()
+            .write_all(&vec![b'D'; 50000])
+            .await
+            .unwrap();
         assert!(read_smtp_reply(&mut reader).await.starts_with("552"));
+        reader.get_mut().write_all(b"NOOP\r\n").await.unwrap();
+        assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
     }
 
     // 3. Truncated TCP stream mid-DATA and mid-BDAT

@@ -16,7 +16,7 @@ use mxwire::client::{
 use mxwire::proto::{ForwardPath, ReversePath};
 use mxwire::queue::{
     BounceHandler, DeliveryHandler, DeliveryOutcome, EnqueueRequest, FsQueueStore, QueueScheduler,
-    QueueStatus, QueueStore, QueuedMessage, RetryPolicy,
+    QueueStore, QueuedMessage, RetryPolicy,
 };
 use mxwire::server::{
     AuthBackendAdapter, EnvelopeContext, ListenerConfig, ListenerMode, MxShieldHttpFilter,
@@ -668,14 +668,10 @@ async fn e2e_queue_outbound_delivery_and_5xx_dsn_bounce_generation() {
     .with_bounce_handler(bounce_handler);
 
     assert_eq!(sched.process_due_once().await.unwrap(), 2);
-    assert_eq!(
-        store.get_metadata(ok_msg.id).await.unwrap().status,
-        QueueStatus::Delivered
-    );
-    assert_eq!(
-        store.get_metadata(bad_msg.id).await.unwrap().status,
-        QueueStatus::Bounced
-    );
+    // Delivered and bounced messages leave the queue (it must shrink);
+    // only the DSN generated for the bounce remains.
+    assert!(store.get_metadata(ok_msg.id).await.is_err());
+    assert!(store.get_metadata(bad_msg.id).await.is_err());
 
     // Verify RFC 3464 DSN bounce was enqueued for alice@local.test with null <> sender
     let all = store.list().await.unwrap();
@@ -1496,4 +1492,121 @@ async fn e2e_dsn_full_hdrs_delay_success_and_notify_never() {
     assert!(!dsns
         .iter()
         .any(|m| m.recipients == vec!["silent@example.com"]));
+}
+
+#[tokio::test]
+async fn e2e_oversize_data_without_size_gets_552_and_connection_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsQueueStore::open(dir.path()).await.unwrap());
+    let sink = Arc::new(QueueMailSink::new(Arc::clone(&store)));
+    let cfg = ServerConfig {
+        max_message_size: 2048,
+        ..ServerConfig::default()
+    };
+    let server = Arc::new(SmtpServer::new(cfg, sink));
+    let (listener, addr) = SmtpServer::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let (tx, rx) = watch::channel(false);
+    let srv = tokio::spawn(async move {
+        let _ = server
+            .serve(
+                listener,
+                ListenerConfig {
+                    bind_addr: addr,
+                    mode: ListenerMode::Plain,
+                    require_auth: false,
+                    require_tls_for_auth: Some(false),
+                    proxy_protocol: false,
+                },
+                rx,
+            )
+            .await;
+    });
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut reader = BufReader::new(tcp);
+    assert!(read_smtp_reply(&mut reader).await.starts_with("220"));
+    reader
+        .get_mut()
+        .write_all(b"EHLO big.test\r\n")
+        .await
+        .unwrap();
+    assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
+
+    // 1) Oversize DATA, CRLF, no SIZE declared -> 552 after the dot.
+    reader
+        .get_mut()
+        .write_all(b"MAIL FROM:<alice@example.com>\r\nRCPT TO:<bob@example.org>\r\nDATA\r\n")
+        .await
+        .unwrap();
+    assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
+    assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
+    assert!(read_smtp_reply(&mut reader).await.starts_with("354"));
+    let mut payload = b"Subject: big\r\n\r\n".to_vec();
+    payload.extend(std::iter::repeat_n(b'A', 5000));
+    payload.extend_from_slice(b"\r\n.\r\n");
+    reader.get_mut().write_all(&payload).await.unwrap();
+    let reply = read_smtp_reply(&mut reader).await;
+    assert!(reply.starts_with("552"), "oversize DATA reply: {reply}");
+
+    // 2) Oversize DATA with bare-LF lines (the live bug: connection was
+    // dropped mid-DATA with no SMTP error) -> still a clean 552.
+    reader
+        .get_mut()
+        .write_all(b"MAIL FROM:<alice@example.com>\r\nRCPT TO:<bob@example.org>\r\nDATA\r\n")
+        .await
+        .unwrap();
+    assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
+    assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
+    assert!(read_smtp_reply(&mut reader).await.starts_with("354"));
+    let mut payload = b"Subject: big\n\n".to_vec();
+    for _ in 0..100 {
+        payload.extend(std::iter::repeat_n(b'B', 76));
+        payload.push(b'\n');
+    }
+    payload.extend_from_slice(b".\n");
+    reader.get_mut().write_all(&payload).await.unwrap();
+    let reply = read_smtp_reply(&mut reader).await;
+    assert!(reply.starts_with("552"), "oversize LF DATA reply: {reply}");
+
+    // 3) Small bare-LF DATA -> clean 550, connection still usable.
+    reader
+        .get_mut()
+        .write_all(b"MAIL FROM:<alice@example.com>\r\nRCPT TO:<bob@example.org>\r\nDATA\r\n")
+        .await
+        .unwrap();
+    assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
+    assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
+    assert!(read_smtp_reply(&mut reader).await.starts_with("354"));
+    reader
+        .get_mut()
+        .write_all(b"Subject: lf\n\nhello\n.\n")
+        .await
+        .unwrap();
+    let reply = read_smtp_reply(&mut reader).await;
+    assert!(reply.starts_with("550"), "bare LF DATA reply: {reply}");
+
+    // 4) Oversize BDAT chunk actually sent -> drained, 552, usable.
+    reader
+        .get_mut()
+        .write_all(
+            b"MAIL FROM:<alice@example.com>\r\nRCPT TO:<bob@example.org>\r\nBDAT 5000 LAST\r\n",
+        )
+        .await
+        .unwrap();
+    assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
+    assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
+    reader.get_mut().write_all(&vec![b'C'; 5000]).await.unwrap();
+    let reply = read_smtp_reply(&mut reader).await;
+    assert!(reply.starts_with("552"), "oversize BDAT reply: {reply}");
+
+    reader.get_mut().write_all(b"NOOP\r\n").await.unwrap();
+    assert!(read_smtp_reply(&mut reader).await.starts_with("250"));
+    reader.get_mut().write_all(b"QUIT\r\n").await.unwrap();
+    let _ = read_smtp_reply(&mut reader).await;
+    assert_eq!(store.list().await.unwrap().len(), 0);
+
+    let _ = tx.send(true);
+    let _ = srv.await;
 }
