@@ -1,5 +1,6 @@
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::auth::{generate_cram_md5_challenge, parse_xoauth2_payload};
@@ -19,14 +20,17 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info_span, warn, Instrument};
 use uuid::Uuid;
 
+use crate::auth::DkimSigner;
 use crate::server::{
-    Authenticator, BareNewlinePolicy, ConnectionGuard, EnvelopeContext, GreylistVerdict,
-    Greylister, ListenerMode, MailSink, RecipientValidator, RecipientVerdict, ServerConfig,
-    ServerMetrics, SlidingWindowRateLimiter, SpamFilterHook, SpamVerdict,
+    Authenticator, BareNewlinePolicy, ConnectionGuard, ConnectionRejectReason, EnvelopeContext,
+    GreylistVerdict, Greylister, ListenerMode, MailSink, RecipientValidator, RecipientVerdict,
+    ServerConfig, ServerMetrics, SlidingWindowRateLimiter, SpamFilterHook, SpamVerdict,
+    TrustedProxy,
 };
 
 const SMUGGLING_REJECT_MSG: &str = "Bare LF/CR not allowed (SMTP smuggling protection)";
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct SessionDeps {
     pub server_config: ServerConfig,
     pub mode: ListenerMode,
@@ -42,6 +46,12 @@ pub struct SessionDeps {
     pub metrics: Arc<ServerMetrics>,
     pub pregreet_delay: Duration,
     pub enforce_sender_login_match: bool,
+    pub sender_aliases: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    pub local_domains: Arc<RwLock<HashSet<String>>>,
+    pub reject_unauthenticated_local_sender: bool,
+    pub dkim_signer: Arc<RwLock<Option<Arc<DkimSigner>>>>,
+    pub proxy_protocol: bool,
+    pub trusted_proxies: Vec<TrustedProxy>,
     pub sink: Arc<dyn MailSink>,
 }
 
@@ -64,17 +74,157 @@ impl Drop for ActiveConnMetricGuard {
 
 /// Drive a single incoming TCP connection through the SMTP state machine with structured tracing.
 pub async fn handle_connection(
-    stream: TcpStream,
+    mut stream: TcpStream,
     peer_ip: IpAddr,
     deps: Arc<SessionDeps>,
     shutdown: watch::Receiver<bool>,
 ) {
     let _conn_guard = ActiveConnMetricGuard::new(Arc::clone(&deps.metrics));
+    let cmd_timeout = deps.server_config.limits.command_timeout;
+
+    // PROXY protocol: recover the real client IP from the trusted proxy
+    // before greeting/TLS, so Received, rate limits, greylisting and the
+    // mxshield scan all see the actual sender instead of the proxy gateway.
+    let mut client_ip = peer_ip;
+    if deps.proxy_protocol {
+        let trusted = deps.trusted_proxies.is_empty()
+            || deps.trusted_proxies.iter().any(|p| p.contains(peer_ip));
+        let parsed = if trusted {
+            read_proxy_header(&mut stream, cmd_timeout).await
+        } else {
+            None
+        };
+        if let Some(ip) = parsed {
+            client_ip = ip
+        } else {
+            warn!(%peer_ip, trusted, "missing/invalid PROXY header on proxy listener");
+            let reply = SmtpReply::perm_fail(
+                421,
+                EnhancedStatusCode(4, 3, 2),
+                "PROXY protocol header required",
+            );
+            let _ = write_reply(&mut stream, &reply, cmd_timeout).await;
+            return;
+        }
+    }
+
+    // Per-IP concurrency & connect-rate guard, keyed on the real client IP.
+    let _ip_permit = match deps.connection_guard.try_acquire(client_ip) {
+        Ok(permit) => permit,
+        Err(reason) => {
+            let (enhanced, msg) = match reason {
+                ConnectionRejectReason::MaxConcurrencyExceeded => (
+                    EnhancedStatusCode(4, 3, 2),
+                    "Too many connections from your IP",
+                ),
+                ConnectionRejectReason::ConnectRateExceeded => (
+                    EnhancedStatusCode(4, 7, 1),
+                    "Connection rate limit exceeded for your IP",
+                ),
+            };
+            let reply = SmtpReply::temp_fail(enhanced, msg);
+            let _ = write_reply(&mut stream, &reply, cmd_timeout).await;
+            return;
+        }
+    };
+
     let session_id = Uuid::new_v4();
-    let span = info_span!("smtp_session", %session_id, %peer_ip, mode = ?deps.mode);
-    handle_connection_inner(stream, peer_ip, deps, shutdown)
+    let span = info_span!("smtp_session", %session_id, %client_ip, mode = ?deps.mode);
+    handle_connection_inner(stream, client_ip, deps, shutdown)
         .instrument(span)
         .await;
+}
+
+/// Read a HAProxy PROXY protocol header (v1 text or v2 binary) and return
+/// the original source IP. `PROXY UNKNOWN` (v1) / LOCAL (v2) yields the
+/// peer address unchanged via `None` handling by the caller only when the
+/// header itself is well-formed; here UNKNOWN returns the destination-less
+/// sentinel by mapping to loopback is wrong, so UNKNOWN returns `Some`
+/// only for TCP4/TCP6 — see `parse_proxy_v1_line`.
+async fn read_proxy_header(stream: &mut TcpStream, cmd_timeout: Duration) -> Option<IpAddr> {
+    // Peek the first bytes to distinguish v1 ("PROXY ") from v2 (signature).
+    let mut head = [0u8; 16];
+    let n = timeout(cmd_timeout, stream.peek(&mut head))
+        .await
+        .ok()?
+        .ok()?;
+    if n < 6 {
+        return None;
+    }
+    if head[..12] == *b"\r\n\r\n\x00\r\nQUIT\n" {
+        // v2: 12-byte signature, ver/cmd, family/proto, 2-byte length.
+        let mut fixed = [0u8; 16];
+        timeout(cmd_timeout, stream.read_exact(&mut fixed))
+            .await
+            .ok()?
+            .ok()?;
+        let len = usize::from(u16::from_be_bytes([fixed[14], fixed[15]]));
+        if len > 512 {
+            return None;
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            timeout(cmd_timeout, stream.read_exact(&mut payload))
+                .await
+                .ok()?
+                .ok()?;
+        }
+        return parse_proxy_v2(&fixed, &payload);
+    }
+    if &head[..6] == b"PROXY " {
+        // v1: single line, max 107 bytes incl. CRLF per spec.
+        let mut line = Vec::with_capacity(108);
+        loop {
+            let mut byte = [0u8; 1];
+            timeout(cmd_timeout, stream.read_exact(&mut byte))
+                .await
+                .ok()?
+                .ok()?;
+            line.push(byte[0]);
+            if line.len() > 107 {
+                return None;
+            }
+            if line.ends_with(b"\r\n") {
+                break;
+            }
+        }
+        return parse_proxy_v1_line(&line);
+    }
+    None
+}
+
+fn parse_proxy_v1_line(line: &[u8]) -> Option<IpAddr> {
+    let text = std::str::from_utf8(line).ok()?.trim_end();
+    let mut parts = text.split_whitespace();
+    if parts.next()? != "PROXY" {
+        return None;
+    }
+    match parts.next()? {
+        "TCP4" | "TCP6" => parts.next()?.parse::<IpAddr>().ok(),
+        // UNKNOWN: proxy could not determine the source; reject rather than
+        // silently attributing mail to the proxy gateway.
+        _ => None,
+    }
+}
+
+fn parse_proxy_v2(fixed: &[u8; 16], payload: &[u8]) -> Option<IpAddr> {
+    // ver_cmd: high nibble version (2), low nibble command (1 = PROXY).
+    if fixed[12] != 0x21 {
+        return None;
+    }
+    match fixed[13] {
+        // AF_INET + STREAM: src addr 4, dst addr 4, src port 2, dst port 2.
+        0x11 if payload.len() >= 12 => Some(IpAddr::V4(Ipv4Addr::new(
+            payload[0], payload[1], payload[2], payload[3],
+        ))),
+        // AF_INET6 + STREAM.
+        0x21 if payload.len() >= 36 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&payload[..16]);
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
 }
 
 async fn handle_connection_inner(
@@ -317,13 +467,26 @@ where
             bdat_buf.clear();
         }
 
-        // Postfix-style reject_sender_login_mismatch enforcement for authenticated sessions
-        if deps.enforce_sender_login_match {
-            if let SmtpCommand::MailFrom { ref path, .. } = cmd {
+        // Sender policy at MAIL FROM:
+        // - authenticated: reject_sender_login_mismatch (own address or a
+        //   configured sender alias for that login);
+        // - unauthenticated: reject claiming a local domain (spoofing).
+        if let SmtpCommand::MailFrom { ref path, .. } = cmd {
+            if let Some(mb) = path.as_mailbox() {
+                let sender = mb.to_string();
+                let sender_lc = sender.to_ascii_lowercase();
                 if let Some(auth_user) = sm.authenticated_user() {
-                    if let Some(mb) = path.as_mailbox() {
-                        let sender = mb.to_string();
-                        match deps.authenticator.owns_sender(auth_user, &sender).await {
+                    if deps.enforce_sender_login_match {
+                        let alias_allowed = deps.sender_aliases.read().is_ok_and(|map| {
+                            map.get(&auth_user.to_ascii_lowercase())
+                                .is_some_and(|allowed| allowed.iter().any(|a| a == &sender_lc))
+                        });
+                        let verdict = if alias_allowed {
+                            Ok(true)
+                        } else {
+                            deps.authenticator.owns_sender(auth_user, &sender).await
+                        };
+                        match verdict {
                             Ok(true) => {}
                             Ok(false) => {
                                 if write_reply(
@@ -361,6 +524,31 @@ where
                                 continue;
                             }
                         }
+                    }
+                } else if deps.reject_unauthenticated_local_sender {
+                    let domain = sender_lc.rsplit_once('@').map(|(_, d)| d.to_string());
+                    let is_local = domain.is_some_and(|d| {
+                        deps.local_domains.read().is_ok_and(|set| set.contains(&d))
+                    });
+                    if is_local {
+                        deps.metrics.inc_messages_rejected();
+                        if write_reply(
+                            reader.get_mut(),
+                            &SmtpReply::perm_fail(
+                                550,
+                                EnhancedStatusCode(5, 7, 1),
+                                format!(
+                                    "Sender address <{sender}> rejected: local sender must authenticate"
+                                ),
+                            ),
+                            cmd_timeout,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return LoopExit::Done;
+                        }
+                        continue;
                     }
                 }
             }
@@ -1151,14 +1339,15 @@ where
     match deps.spam_filter.inspect(&ctx, &body).await {
         Ok(SpamVerdict::Accept) => {}
         Ok(SpamVerdict::AddHeader { name, value }) => {
-            let mut prefixed = format!("{name}: {value}\r\n").into_bytes();
-            prefixed.extend_from_slice(&body);
-            body = prefixed;
+            body = prepend_headers(&[(name, value)], body);
         }
-        Ok(SpamVerdict::Quarantine { reason }) => {
-            let mut prefixed = format!("X-Mxwire-Quarantine: {reason}\r\n").into_bytes();
-            prefixed.extend_from_slice(&body);
-            body = prefixed;
+        Ok(SpamVerdict::AddHeaders(headers)) => {
+            body = prepend_headers(&headers, body);
+        }
+        Ok(SpamVerdict::Quarantine { reason, headers }) => {
+            let mut all = vec![("X-Mxwire-Quarantine".to_string(), reason)];
+            all.extend(headers);
+            body = prepend_headers(&all, body);
         }
         Ok(SpamVerdict::Reject { code, reason }) => {
             deps.metrics.inc_messages_rejected();
@@ -1207,6 +1396,24 @@ where
     final_body.extend_from_slice(received_header.as_bytes());
     final_body.extend_from_slice(&body);
 
+    // DKIM-sign authenticated submission at acceptance: covers local LMTP
+    // delivery and outbound relay with exactly one signature, already
+    // present in the queued copy. Unauthenticated inbound mail is never
+    // signed with our key.
+    if ctx.auth_user.is_some() {
+        let dkim = deps.dkim_signer.read().ok().and_then(|guard| guard.clone());
+        if let Some(signer) = dkim {
+            if signer.covers_sender(&ctx.reverse_path) && !signer.already_signed(&final_body) {
+                match signer.sign_message(&final_body) {
+                    Ok(signed) => final_body = signed,
+                    Err(e) => {
+                        warn!(error = %e, sender = %ctx.reverse_path, "DKIM signing failed; delivering unsigned");
+                    }
+                }
+            }
+        }
+    }
+
     match deps.sink.deliver(&ctx, final_body).await {
         Ok(queue_id) => {
             deps.metrics.inc_messages_accepted();
@@ -1228,6 +1435,24 @@ where
             .await
         }
     }
+}
+
+/// Prepend filter-supplied headers, dropping anything that could inject
+/// extra headers (invalid field name or CR/LF in the value is stripped).
+fn prepend_headers(headers: &[(String, String)], body: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, value) in headers {
+        let valid_name =
+            !name.is_empty() && name.bytes().all(|b| (33..=126).contains(&b) && b != b':');
+        if !valid_name {
+            warn!(header = %name, "dropping filter header with invalid name");
+            continue;
+        }
+        let clean_value: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        out.extend_from_slice(format!("{name}: {clean_value}\r\n").as_bytes());
+    }
+    out.extend(body);
+    out
 }
 
 fn build_received_header(hostname: &str, ctx: &EnvelopeContext) -> String {

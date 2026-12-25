@@ -1,5 +1,6 @@
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::proto::{EnhancedStatusCode, SmtpReply};
@@ -12,12 +13,13 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
+use crate::auth::DkimSigner;
 use crate::server::session::{handle_connection, SessionDeps};
 use crate::server::{
     AcceptAllRecipientValidator, Authenticator, BareNewlinePolicy, ConnectionGuard,
-    ConnectionGuardConfig, ConnectionRejectReason, Greylister, ListenerConfig, ListenerMode,
-    MailSink, NoopSpamFilter, RecipientValidator, RejectAllAuthenticator, ServerConfig,
-    ServerError, ServerMetrics, SlidingWindowRateLimiter, SpamFilterHook,
+    ConnectionGuardConfig, Greylister, ListenerConfig, ListenerMode, MailSink, NoopSpamFilter,
+    RecipientValidator, RejectAllAuthenticator, ServerConfig, ServerError, ServerMetrics,
+    SlidingWindowRateLimiter, SpamFilterHook, TrustedProxy,
 };
 
 /// Async Tokio SMTP server with connection limiting, virtual routing, rate limiting,
@@ -34,6 +36,12 @@ pub struct SmtpServer {
     metrics: Arc<ServerMetrics>,
     pregreet_delay: Duration,
     enforce_sender_login_match: bool,
+    /// auth_user (lowercase) -> extra MAIL FROM addresses that user may send as.
+    sender_aliases: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    local_domains: Arc<RwLock<HashSet<String>>>,
+    reject_unauthenticated_local_sender: bool,
+    dkim_signer: Arc<RwLock<Option<Arc<DkimSigner>>>>,
+    trusted_proxies: Vec<TrustedProxy>,
     sink: Arc<dyn MailSink>,
 }
 
@@ -65,6 +73,11 @@ impl SmtpServer {
             metrics: Arc::new(ServerMetrics::new()),
             pregreet_delay: Duration::ZERO,
             enforce_sender_login_match: false,
+            sender_aliases: Arc::new(RwLock::new(HashMap::new())),
+            local_domains: Arc::new(RwLock::new(HashSet::new())),
+            reject_unauthenticated_local_sender: false,
+            dkim_signer: Arc::new(RwLock::new(None)),
+            trusted_proxies: Vec::new(),
             sink,
         }
     }
@@ -135,6 +148,90 @@ impl SmtpServer {
         self
     }
 
+    /// Extra sender addresses each authenticated user may use
+    /// (`smtpd_sender_login_maps`): map of auth user -> allowed MAIL FROM list.
+    pub fn with_sender_aliases(self, aliases: HashMap<String, Vec<String>>) -> Self {
+        self.reload_sender_aliases(aliases);
+        self
+    }
+
+    /// Replace the sender-alias map on a running server (config reload).
+    pub fn reload_sender_aliases(&self, aliases: HashMap<String, Vec<String>>) {
+        let normalized = aliases
+            .into_iter()
+            .map(|(user, senders)| {
+                (
+                    user.trim().to_ascii_lowercase(),
+                    senders
+                        .into_iter()
+                        .map(|a| a.trim().to_ascii_lowercase())
+                        .collect(),
+                )
+            })
+            .collect();
+        if let Ok(mut guard) = self.sender_aliases.write() {
+            *guard = normalized;
+        }
+    }
+
+    /// Local/virtual domains whose senders must authenticate.
+    pub fn with_local_domains<I, S>(self, domains: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.reload_local_domains(domains);
+        self
+    }
+
+    /// Replace the local-domain set on a running server (config reload).
+    pub fn reload_local_domains<I, S>(&self, domains: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let normalized: HashSet<String> = domains
+            .into_iter()
+            .map(|d| {
+                d.as_ref()
+                    .trim()
+                    .trim_start_matches('@')
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        if let Ok(mut guard) = self.local_domains.write() {
+            *guard = normalized;
+        }
+    }
+
+    /// Reject unauthenticated MAIL FROM claiming a local domain (spoofing).
+    pub fn with_reject_unauthenticated_local_sender(mut self, reject: bool) -> Self {
+        self.reject_unauthenticated_local_sender = reject;
+        self
+    }
+
+    /// DKIM-sign authenticated submission mail (local LMTP and relay alike)
+    /// at acceptance time, so the queued copy already carries the signature.
+    pub fn with_dkim_signer(self, signer: Arc<DkimSigner>) -> Self {
+        self.reload_dkim_signer(Some(signer));
+        self
+    }
+
+    /// Replace/remove the DKIM signer on a running server (key rotation).
+    pub fn reload_dkim_signer(&self, signer: Option<Arc<DkimSigner>>) {
+        if let Ok(mut guard) = self.dkim_signer.write() {
+            *guard = signer;
+        }
+    }
+
+    /// Peers allowed to supply a PROXY-protocol header on listeners with
+    /// `proxy_protocol = true`. Empty means any peer (only safe when the
+    /// listener is reachable exclusively through the proxy).
+    pub fn with_trusted_proxies(mut self, proxies: Vec<TrustedProxy>) -> Self {
+        self.trusted_proxies = proxies;
+        self
+    }
+
     /// Bind a listener socket and return both the `TcpListener` and its resolved `SocketAddr`.
     pub async fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), ServerError> {
         let listener = TcpListener::bind(addr).await?;
@@ -176,6 +273,12 @@ impl SmtpServer {
             metrics: Arc::clone(&self.metrics),
             pregreet_delay: self.pregreet_delay,
             enforce_sender_login_match: self.enforce_sender_login_match,
+            sender_aliases: Arc::clone(&self.sender_aliases),
+            local_domains: Arc::clone(&self.local_domains),
+            reject_unauthenticated_local_sender: self.reject_unauthenticated_local_sender,
+            dkim_signer: Arc::clone(&self.dkim_signer),
+            proxy_protocol: listener_cfg.proxy_protocol,
+            trusted_proxies: self.trusted_proxies.clone(),
             sink: Arc::clone(&self.sink),
         });
 
@@ -216,32 +319,12 @@ impl SmtpServer {
                         continue;
                     };
 
-                    // Per-IP concurrency & connect-rate guard (RAII permit)
-                    let ip_permit = match self.connection_guard.try_acquire(peer_ip) {
-                        Ok(p) => p,
-                        Err(ConnectionRejectReason::MaxConcurrencyExceeded) => {
-                            let reply = SmtpReply::temp_fail(
-                                EnhancedStatusCode(4, 3, 2),
-                                "Too many connections from your IP",
-                            );
-                            let _ = timeout(Duration::from_secs(5), stream.write_all(reply.to_wire().as_bytes())).await;
-                            continue;
-                        }
-                        Err(ConnectionRejectReason::ConnectRateExceeded) => {
-                            let reply = SmtpReply::temp_fail(
-                                EnhancedStatusCode(4, 7, 1),
-                                "Connection rate limit exceeded for your IP",
-                            );
-                            let _ = timeout(Duration::from_secs(5), stream.write_all(reply.to_wire().as_bytes())).await;
-                            continue;
-                        }
-                    };
-
+                    // Per-IP guard runs inside the session, after any PROXY
+                    // header is parsed, so limits key on the real client IP.
                     let deps = Arc::clone(&deps);
                     let session_shutdown = shutdown.clone();
                     active_tasks.spawn(async move {
                         let _global_permit = permit;
-                        let _ip_permit = ip_permit;
                         handle_connection(stream, peer_ip, deps, session_shutdown).await;
                     });
                 }

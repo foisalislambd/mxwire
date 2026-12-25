@@ -44,6 +44,7 @@ async fn spawn_plain_server(
         mode: ListenerMode::Plain,
         require_auth,
         require_tls_for_auth: Some(false),
+        proxy_protocol: false,
     };
     let handle = tokio::spawn(async move {
         let _ = server.serve(listener, lcfg, rx).await;
@@ -378,6 +379,7 @@ async fn e2e_adversarial_oversized_nul_truncated_bdat_auth_pipeline() {
                     mode: ListenerMode::ImplicitTls,
                     require_auth: false,
                     require_tls_for_auth: Some(true),
+                    proxy_protocol: false,
                 },
                 tls_rx,
             )

@@ -1,6 +1,6 @@
 mod config;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,8 +20,8 @@ use mxwire::queue::{
     QueuedMessage,
 };
 use mxwire::server::{
-    AuthBackendAdapter, MxShieldHttpFilter, ObservabilityServer, QueueMailSink,
-    SlidingWindowRateLimiter, SmtpServer, VirtualRouter,
+    AuthBackendAdapter, MxShieldHttpFilter, ObservabilityServer, QueueMailSink, RecipientValidator,
+    SlidingWindowRateLimiter, SmtpServer, TrustedProxy, VirtualRouter,
 };
 use mxwire::tls::{
     build_server_config_from_files, HickoryTlsPolicyResolver, MtaStsCache, MtaStsPolicy,
@@ -32,7 +32,7 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
-use crate::config::MxwireConfig;
+use crate::config::{MxwireConfig, RoutingSection};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -240,6 +240,65 @@ async fn main() -> Result<()> {
     }
 }
 
+/// Sender-alias map for `reject_sender_login_mismatch`: explicit
+/// `[routing.sender_aliases]` plus every alias target may send as the alias.
+fn build_sender_aliases(routing: Option<&RoutingSection>) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(routing) = routing {
+        for (user, senders) in &routing.sender_aliases {
+            map.entry(user.clone()).or_default().extend(senders.clone());
+        }
+        for (alias, targets) in &routing.aliases {
+            for target in targets {
+                map.entry(target.clone()).or_default().push(alias.clone());
+            }
+        }
+    }
+    map
+}
+
+/// Local domains for the unauthenticated-local-sender check.
+fn build_local_domains(cfg: &MxwireConfig) -> Vec<String> {
+    let mut domains: Vec<String> = cfg
+        .lmtp
+        .as_ref()
+        .map(|l| l.local_domains.clone())
+        .unwrap_or_default();
+    if let Some(routing) = &cfg.routing {
+        domains.extend(routing.virtual_domains.clone());
+        for mb in routing.mailboxes.iter().chain(routing.aliases.keys()) {
+            if let Some((_, dom)) = mb.rsplit_once('@') {
+                domains.push(dom.to_string());
+            }
+        }
+        domains.extend(routing.catch_alls.keys().cloned());
+    }
+    domains
+}
+
+/// Load the configured DKIM signer (Ed25519 base64 seed or PEM; RSA PEM).
+fn load_dkim_signer(cfg: &MxwireConfig) -> Result<Option<Arc<DkimSigner>>> {
+    let Some(dkim_cfg) = &cfg.dkim else {
+        return Ok(None);
+    };
+    let raw_key = match (&dkim_cfg.key, &dkim_cfg.key_path) {
+        (Some(key), _) => key.clone(),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .with_context(|| format!("reading DKIM key {}", path.display()))?,
+        (None, None) => bail!("[dkim] requires key_path or key"),
+    };
+    let signing_key = match dkim_cfg.algorithm.to_ascii_lowercase().as_str() {
+        "ed25519" => DkimSigningKey::Ed25519(DkimKeyPair::from_key_material(&raw_key)?),
+        "rsa" => DkimSigningKey::Rsa(RsaDkimKeyPair::from_key_material(&raw_key)?),
+        other => bail!("unsupported DKIM algorithm '{other}' (expected ed25519 or rsa)"),
+    };
+    Ok(Some(Arc::new(DkimSigner::new(
+        &dkim_cfg.domain,
+        &dkim_cfg.selector,
+        signing_key,
+    ))))
+}
+
 async fn run_serve(config_path: PathBuf) -> Result<()> {
     let cfg = MxwireConfig::load(&config_path)?;
     tracing_subscriber::fmt()
@@ -266,21 +325,43 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
         }
     }
 
+    let mut router_handle: Option<Arc<VirtualRouter>> = None;
     if let Some(routing_cfg) = &cfg.routing {
         let router = Arc::new(VirtualRouter::new(routing_cfg.allow_authenticated_relay));
-        for dom in &routing_cfg.virtual_domains {
-            router.add_domain(dom).await;
-        }
-        for mb in &routing_cfg.mailboxes {
-            router.add_mailbox(mb).await;
-        }
-        for (alias, targets) in &routing_cfg.aliases {
-            router.add_alias(alias, targets.clone()).await;
-        }
-        for (dom, targets) in &routing_cfg.catch_alls {
-            router.add_catch_all(dom, targets.clone()).await;
-        }
-        server = server.with_recipient_validator(router);
+        router
+            .replace_all(
+                routing_cfg.virtual_domains.clone(),
+                routing_cfg.mailboxes.clone(),
+                routing_cfg.aliases.clone(),
+                routing_cfg.catch_alls.clone(),
+            )
+            .await;
+        let validator: Arc<dyn RecipientValidator> = Arc::clone(&router) as Arc<_>;
+        server = server.with_recipient_validator(validator);
+        router_handle = Some(router);
+    }
+
+    // Sender policy: on by default in the daemon (config can disable).
+    server = server
+        .with_enforce_sender_login_match(cfg.server.enforce_sender_login_match)
+        .with_reject_unauthenticated_local_sender(cfg.server.reject_unauthenticated_local_sender)
+        .with_sender_aliases(build_sender_aliases(cfg.routing.as_ref()))
+        .with_local_domains(build_local_domains(&cfg));
+
+    let trusted_proxies: Vec<TrustedProxy> = cfg
+        .server
+        .trusted_proxies
+        .iter()
+        .map(|p| TrustedProxy::parse(p).map_err(|e| anyhow::anyhow!(e)))
+        .collect::<Result<_>>()?;
+    server = server.with_trusted_proxies(trusted_proxies);
+
+    // DKIM: sign authenticated submission at acceptance (local + relay);
+    // the outbound client keeps the signer for internally generated mail
+    // (DSNs) and skips messages already signed at submission.
+    let dkim_signer = load_dkim_signer(&cfg)?;
+    if let Some(signer) = &dkim_signer {
+        server = server.with_dkim_signer(Arc::clone(signer));
     }
 
     if let Some(shield) = &cfg.mxshield {
@@ -329,19 +410,8 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
         smtp_client = smtp_client.with_sender_relay_map(Arc::new(relay_map));
     }
 
-    if let Some(dkim_cfg) = &cfg.dkim {
-        let raw_key = std::fs::read_to_string(&dkim_cfg.key_path)
-            .with_context(|| format!("reading DKIM key {}", dkim_cfg.key_path.display()))?;
-        let signing_key = match dkim_cfg.algorithm.to_ascii_lowercase().as_str() {
-            "ed25519" => DkimSigningKey::Ed25519(DkimKeyPair::from_secret_base64(&raw_key)?),
-            "rsa" => DkimSigningKey::Rsa(RsaDkimKeyPair::from_pkcs8_pem(&raw_key)?),
-            other => bail!("unsupported DKIM algorithm '{other}' (expected ed25519 or rsa)"),
-        };
-        smtp_client = smtp_client.with_dkim_signer(Arc::new(DkimSigner::new(
-            &dkim_cfg.domain,
-            &dkim_cfg.selector,
-            signing_key,
-        )));
+    if let Some(signer) = &dkim_signer {
+        smtp_client = smtp_client.with_dkim_signer(Arc::clone(signer));
     }
 
     let mx_resolver: Arc<dyn MxResolver> = if let Some(relay) = &cfg.outbound.relay_host {
@@ -449,6 +519,72 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
             error!(error = %e, "queue scheduler exited with error");
         }
     }));
+
+    // SIGHUP: reload routing table, sender aliases, local domains and the
+    // DKIM signer from the config file without restarting (Postfix `reload`).
+    #[cfg(unix)]
+    {
+        let reload_server = Arc::clone(&server);
+        let reload_router = router_handle.clone();
+        let reload_path = config_path.clone();
+        let mut reload_rx = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            use tokio::signal::unix::{signal, SignalKind};
+            let Ok(mut hup) = signal(SignalKind::hangup()) else {
+                return;
+            };
+            loop {
+                tokio::select! {
+                    _ = hup.recv() => {
+                        match MxwireConfig::load(&reload_path) {
+                            Ok(new_cfg) => {
+                                if let Some(router) = &reload_router {
+                                    let routing = new_cfg.routing.clone().unwrap_or_else(|| {
+                                        crate::config::RoutingSection {
+                                            virtual_domains: Vec::new(),
+                                            mailboxes: Vec::new(),
+                                            aliases: HashMap::new(),
+                                            catch_alls: HashMap::new(),
+                                            sender_aliases: HashMap::new(),
+                                            allow_authenticated_relay: true,
+                                        }
+                                    });
+                                    router
+                                        .replace_all(
+                                            routing.virtual_domains,
+                                            routing.mailboxes,
+                                            routing.aliases,
+                                            routing.catch_alls,
+                                        )
+                                        .await;
+                                }
+                                reload_server.reload_sender_aliases(build_sender_aliases(
+                                    new_cfg.routing.as_ref(),
+                                ));
+                                reload_server
+                                    .reload_local_domains(build_local_domains(&new_cfg));
+                                match load_dkim_signer(&new_cfg) {
+                                    Ok(signer) => reload_server.reload_dkim_signer(signer),
+                                    Err(e) => {
+                                        error!(error = %e, "SIGHUP reload: DKIM signer kept (load failed)");
+                                    }
+                                }
+                                info!("SIGHUP: routing/sender-alias/local-domain/DKIM config reloaded");
+                            }
+                            Err(e) => {
+                                error!(error = %e, "SIGHUP reload failed; keeping previous config");
+                            }
+                        }
+                    }
+                    _ = reload_rx.changed() => {
+                        if *reload_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }));
+    }
 
     wait_for_shutdown_signal().await;
     info!("shutdown signal received; draining listeners and queue scheduler");

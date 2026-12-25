@@ -671,9 +671,15 @@ impl SmtpClient {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        // Optional outbound DKIM signing prior to transmission
+        // Optional outbound DKIM signing prior to transmission. Skip when the
+        // message was already signed at submission time (same domain+selector)
+        // so relaying never stacks duplicate DKIM-Signature headers.
         let payload_bytes: Vec<u8> = if let Some(signer) = &self.dkim_signer {
-            signer.sign_message(&msg.raw_data)?
+            if signer.already_signed(&msg.raw_data) {
+                msg.raw_data.clone()
+            } else {
+                signer.sign_message(&msg.raw_data)?
+            }
         } else {
             msg.raw_data.clone()
         };

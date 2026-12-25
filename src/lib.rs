@@ -1,4 +1,4 @@
-//! mxwire — Memory-safe Rust SMTP MTA, submission server, DKIM/ARC signer, MTA-STS/DANE client, and disk queue.
+//! mxwire — Memory-safe Rust SMTP MTA, submission server, DKIM signer, MTA-STS/DANE client, and disk queue.
 
 #![forbid(unsafe_code)]
 

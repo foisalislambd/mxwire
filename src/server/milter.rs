@@ -232,7 +232,10 @@ impl MilterClient {
                 }
                 SMFIR_QUARANTINE => {
                     let reason = parse_cstr(&rpayload);
-                    pending_verdict = Some(SpamVerdict::Quarantine { reason });
+                    pending_verdict = Some(SpamVerdict::Quarantine {
+                        reason,
+                        headers: Vec::new(),
+                    });
                 }
                 SMFIR_CONTINUE | SMFIR_ACCEPT => {
                     let _ = write_packet(&mut stream, SMFIC_QUIT, &[], self.io_timeout).await;
@@ -255,6 +258,7 @@ impl MilterClient {
                     let _ = write_packet(&mut stream, SMFIC_QUIT, &[], self.io_timeout).await;
                     return Ok(SpamVerdict::Quarantine {
                         reason: "Milter requested discard".to_string(),
+                        headers: Vec::new(),
                     });
                 }
                 SMFIR_REPLYCODE => {
@@ -299,6 +303,7 @@ impl MilterClient {
                 SMFIR_DISCARD => {
                     return Ok(Some(SpamVerdict::Quarantine {
                         reason: "Milter requested discard".to_string(),
+                        headers: Vec::new(),
                     }));
                 }
                 SMFIR_REPLYCODE => return Ok(Some(parse_replycode_verdict(&rpayload))),

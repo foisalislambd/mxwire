@@ -18,7 +18,7 @@ mod srs;
 
 pub use config::{
     BareNewlinePolicy, ConnectionLimits, ListenerConfig, ListenerMode, RateLimitConfig,
-    ServerConfig,
+    ServerConfig, TrustedProxy,
 };
 pub use error::ServerError;
 pub use greylist::{GreylistConfig, GreylistVerdict, Greylister};
