@@ -14,6 +14,10 @@ enforce_sender_login_match = true
 reject_unauthenticated_local_sender = true
 # Peers allowed to send PROXY-protocol headers (Docker gateway range):
 # trusted_proxies = ["172.16.0.0/12"]
+# Peers allowed to relay without AUTH (Postfix mynetworks): the Docker
+# internal network, so dovecrate can submit Sieve vacation replies and
+# redirects/forwarding. Only networks unreachable from the internet.
+# trusted_relay_networks = ["172.16.0.0/12"]
 
 [tls]
 cert_path = "/etc/mxwire/tls/fullchain.pem"

@@ -18,7 +18,7 @@ mod srs;
 
 pub use config::{
     BareNewlinePolicy, ConnectionLimits, ListenerConfig, ListenerMode, RateLimitConfig,
-    ServerConfig, TrustedProxy,
+    ServerConfig, TrustedNetwork, TrustedProxy,
 };
 pub use error::ServerError;
 pub use greylist::{GreylistConfig, GreylistVerdict, Greylister};
@@ -244,6 +244,30 @@ mod tests {
         assert_eq!(
             gl.check(ip, "sender@ext.org", "alice@example.com").await,
             GreylistVerdict::Pass
+        );
+    }
+
+    #[tokio::test]
+    async fn forwarding_alias_keep_copy_resolves_local_and_external() {
+        let router = VirtualRouter::new(true);
+        router.add_mailbox("alice@example.com").await;
+        router
+            .add_alias(
+                "alice@example.com",
+                vec!["alice@remote.test".into(), "alice@example.com".into()],
+            )
+            .await;
+        assert_eq!(
+            router.resolve("alice@example.com", false).await,
+            RouteResolution::Local(vec!["alice@example.com".into(), "alice@remote.test".into()])
+        );
+        // Without keep-copy only the external target resolves.
+        router
+            .add_alias("alice@example.com", vec!["alice@remote.test".into()])
+            .await;
+        assert_eq!(
+            router.resolve("alice@example.com", false).await,
+            RouteResolution::Local(vec!["alice@remote.test".into()])
         );
     }
 }

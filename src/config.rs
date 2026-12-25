@@ -64,6 +64,13 @@ pub struct ServerSection {
     /// for the Docker gateway. Empty = any peer (proxy-only listeners).
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// Peers (IP or CIDR) allowed to relay without AUTH (Postfix
+    /// `mynetworks`), e.g. `["172.16.0.0/12"]` for the Docker
+    /// internal network so dovecrate can submit Sieve vacation
+    /// replies and redirects. Only networks unreachable from the
+    /// internet belong here. Empty = no unauthenticated relay.
+    #[serde(default)]
+    pub trusted_relay_networks: Vec<String>,
 }
 
 fn default_max_line_len() -> usize {
@@ -280,6 +287,9 @@ impl MxwireConfig {
         }
         for proxy in &self.server.trusted_proxies {
             mxwire::server::TrustedProxy::parse(proxy).map_err(|e| anyhow::anyhow!(e))?;
+        }
+        for network in &self.server.trusted_relay_networks {
+            mxwire::server::TrustedNetwork::parse(network).map_err(|e| anyhow::anyhow!(e))?;
         }
         if let Some(dkim) = &self.dkim {
             if dkim.key_path.is_none() && dkim.key.is_none() {

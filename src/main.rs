@@ -21,7 +21,7 @@ use mxwire::queue::{
 };
 use mxwire::server::{
     AuthBackendAdapter, MxShieldHttpFilter, ObservabilityServer, QueueMailSink, RecipientValidator,
-    SlidingWindowRateLimiter, SmtpServer, TrustedProxy, VirtualRouter,
+    SlidingWindowRateLimiter, SmtpServer, TrustedNetwork, TrustedProxy, VirtualRouter,
 };
 use mxwire::tls::{
     build_server_config_from_files, HickoryTlsPolicyResolver, MtaStsCache, MtaStsPolicy,
@@ -387,6 +387,20 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
         .map(|p| TrustedProxy::parse(p).map_err(|e| anyhow::anyhow!(e)))
         .collect::<Result<_>>()?;
     server = server.with_trusted_proxies(trusted_proxies);
+
+    let trusted_relay_networks: Vec<TrustedNetwork> = cfg
+        .server
+        .trusted_relay_networks
+        .iter()
+        .map(|n| TrustedNetwork::parse(n).map_err(|e| anyhow::anyhow!(e)))
+        .collect::<Result<_>>()?;
+    if !trusted_relay_networks.is_empty() {
+        info!(
+            networks = ?cfg.server.trusted_relay_networks,
+            "trusted relay networks enabled (unauthenticated relay for internal services)"
+        );
+    }
+    server = server.with_trusted_relay_networks(trusted_relay_networks);
 
     // DKIM: sign authenticated submission at acceptance (local + relay);
     // the outbound client keeps the signer for internally generated mail
