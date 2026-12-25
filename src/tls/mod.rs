@@ -296,6 +296,20 @@ max_age: 3600
             .await
             .is_err());
 
+        // Bogus with NO records under opportunistic default = no DANE
+        // published (e.g. NXDOMAIN from an unsigned zone); must not
+        // defer ordinary mail.
+        let bogus_empty = DnssecMockResolver {
+            status: DnssecStatus::Bogus,
+            tlsa: vec![],
+            sts: None,
+        };
+        let eff = engine
+            .resolve(&bogus_empty, "example.com", "mx.example.com", 25)
+            .await
+            .expect("bogus-empty opportunistic resolves");
+        assert_eq!(eff.level, TlsSecurityLevel::May);
+
         // Authenticated TLSA enforces DANE
         let auth = DnssecMockResolver {
             status: DnssecStatus::Authenticated,

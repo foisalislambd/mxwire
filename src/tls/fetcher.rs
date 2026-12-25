@@ -233,6 +233,19 @@ impl TlsPolicyResolver for HickoryTlsPolicyResolver {
                     });
                 }
                 let msg = e.to_string().to_ascii_lowercase();
+                // NXDOMAIN / NODATA from an unsigned zone: the
+                // validating resolver reports missing NSEC proof, but
+                // that only means "no TLSA published" — it must not be
+                // classified Bogus, or opportunistic delivery defers
+                // forever to ordinary domains without DANE (seen live
+                // with mail-tester.com).
+                if msg.contains("nxdomain") || msg.contains("no records found") {
+                    debug!(%qname, "no TLSA records found (NXDOMAIN/NODATA)");
+                    return Ok(TlsaLookupResult {
+                        status: DnssecStatus::Insecure,
+                        records: Vec::new(),
+                    });
+                }
                 if msg.contains("dnssec")
                     || msg.contains("rrsig")
                     || msg.contains("bogus")
