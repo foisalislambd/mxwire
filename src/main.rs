@@ -258,19 +258,16 @@ fn load_arc_signer(
             ))));
         }
     }
-    match dkim_signer {
-        Some(signer) => {
-            info!(
-                domain = %signer.domain,
-                selector = %signer.selector,
-                "ARC sealing enabled with DKIM identity"
-            );
-            Ok(Some(Arc::new(signer.to_arc_signer(&authserv_id(cfg)))))
-        }
-        None => {
-            warn!("no DKIM/ARC signing key configured; forwarded mail will not be ARC-sealed");
-            Ok(None)
-        }
+    if let Some(signer) = dkim_signer {
+        info!(
+            domain = %signer.domain,
+            selector = %signer.selector,
+            "ARC sealing enabled with DKIM identity"
+        );
+        Ok(Some(Arc::new(signer.to_arc_signer(&authserv_id(cfg)))))
+    } else {
+        warn!("no DKIM/ARC signing key configured; forwarded mail will not be ARC-sealed");
+        Ok(None)
     }
 }
 
@@ -297,20 +294,20 @@ fn load_srs(cfg: &MxwireConfig) -> Result<Option<Arc<SrsRewriter>>> {
         .clone()
         .unwrap_or_else(|| cfg.server.hostname.clone());
     let mut config = SrsConfig::new(domain.clone(), secret);
-    config.previous_secrets = srs.previous_secrets.clone();
+    config.previous_secrets.clone_from(&srs.previous_secrets);
     config.max_age_days = srs.max_age_days;
     info!(domain = %domain, "SRS rewriting enabled");
     Ok(Some(Arc::new(SrsRewriter::new(config)?)))
 }
 
 /// BCC rules from config as (always, sender, recipient) tuples.
-fn bcc_rules(
-    cfg: &MxwireConfig,
-) -> (
+type BccRulesTuple = (
     Vec<String>,
     HashMap<String, Vec<String>>,
     HashMap<String, Vec<String>>,
-) {
+);
+
+fn bcc_rules(cfg: &MxwireConfig) -> BccRulesTuple {
     match &cfg.routing {
         Some(routing) => (
             routing.always_bcc.clone(),

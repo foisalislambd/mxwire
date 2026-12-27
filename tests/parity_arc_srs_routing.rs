@@ -304,7 +304,7 @@ fn queued(sender: &str, rcpts: &[&str], auth_user: Option<&str>) -> QueuedMessag
     }
 }
 
-async fn routing_handler(
+fn routing_handler(
     transport_map: Arc<TransportMap>,
     srs: Option<Arc<SrsRewriter>>,
     arc: Option<Arc<ArcSigner>>,
