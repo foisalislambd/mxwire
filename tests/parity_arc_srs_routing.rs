@@ -721,7 +721,7 @@ async fn smtp_inbound_strips_forged_headers_and_records_arc_result() {
         String::from_utf8_lossy(&sealed)
     );
 
-    let server = start_server(Arc::clone(&dns), None, Arc::new(BccMap::new()));
+    let server = start_server(Arc::clone(&dns), None, Arc::new(BccMap::new())).await;
     let replies = smtp_dialogue(
         server.addr,
         &[
