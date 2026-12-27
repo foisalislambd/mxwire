@@ -6,6 +6,7 @@ mod config;
 mod error;
 mod greylist;
 mod guard;
+mod headers;
 mod hooks;
 mod metrics;
 mod milter;
@@ -25,6 +26,7 @@ pub use greylist::{GreylistConfig, GreylistVerdict, Greylister};
 pub use guard::{
     ConnectionGuard, ConnectionGuardConfig, ConnectionRejectReason, IpConnectionPermit,
 };
+pub use headers::{own_authentication_results, strip_forged_headers};
 pub use hooks::{
     AuthBackendAdapter, Authenticator, EnvelopeContext, MailSink, MessageFilter,
     MessageFilterVerdict, MxShieldHttpFilter, NoopSpamFilter, QueueMailSink,
@@ -37,8 +39,8 @@ pub use milter::{
 };
 pub use ratelimit::SlidingWindowRateLimiter;
 pub use routing::{
-    AcceptAllRecipientValidator, RecipientValidator, RecipientVerdict, RouteResolution,
-    TransportMap, TransportTarget, VirtualRouter,
+    parse_transport_target, AcceptAllRecipientValidator, BccMap, RecipientValidator,
+    RecipientVerdict, RouteResolution, TransportMap, TransportTarget, VirtualRouter,
 };
 pub use server::SmtpServer;
 pub use srs::{SrsConfig, SrsError, SrsRewriter};
@@ -113,20 +115,11 @@ mod tests {
     #[tokio::test]
     async fn transport_map_precedence_and_rules() {
         let map = TransportMap::new();
-        map.add_rule(
-            "*",
-            TransportTarget::SmtpRelay {
-                host: "relay.default".to_string(),
-                port: 25,
-            },
-        )
-        .await;
+        map.add_rule("*", TransportTarget::smtp_relay("relay.default", 25))
+            .await;
         map.add_rule(
             ".example.com",
-            TransportTarget::SmtpRelay {
-                host: "sub.relay".to_string(),
-                port: 2525,
-            },
+            TransportTarget::smtp_relay("sub.relay", 2525),
         )
         .await;
         map.add_rule(
@@ -155,10 +148,7 @@ mod tests {
         );
         assert_eq!(
             map.lookup("bob@dept.example.com").await,
-            Some(TransportTarget::SmtpRelay {
-                host: "sub.relay".to_string(),
-                port: 2525
-            })
+            Some(TransportTarget::smtp_relay("sub.relay", 2525))
         );
         assert_eq!(
             map.lookup("blocked@other.org").await,
@@ -169,10 +159,7 @@ mod tests {
         );
         assert_eq!(
             map.lookup("anyone@external.net").await,
-            Some(TransportTarget::SmtpRelay {
-                host: "relay.default".to_string(),
-                port: 25
-            })
+            Some(TransportTarget::smtp_relay("relay.default", 25))
         );
     }
 

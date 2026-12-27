@@ -1,6 +1,7 @@
-//! SPF (RFC 7208), DKIM (RFC 6376 / RFC 8463 Ed25519 + RSA-SHA256), DMARC (RFC 7489),
+//! SPF (RFC 7208), DKIM (RFC 6376 / RFC 8463 Ed25519 + RSA-SHA256), ARC (RFC 8617), DMARC (RFC 7489),
 //! and Argon2id/PostgreSQL SMTP authentication primitives.
 
+mod arc;
 mod auth_backend;
 mod dkim;
 mod dmarc;
@@ -8,6 +9,7 @@ mod dns;
 mod error;
 mod spf;
 
+pub use arc::{arc_instance_count, has_arc_headers, verify_arc, ArcResult, ArcSigner};
 pub use auth_backend::{
     compute_cram_md5_digest, generate_cram_md5_challenge, hash_password_argon2id,
     parse_xoauth2_payload, verify_cram_md5_response, verify_password_argon2id, AuthBackend,
@@ -20,7 +22,7 @@ pub use dkim::{
 pub use dmarc::{
     domains_aligned, evaluate_dmarc, AlignmentMode, DmarcEvaluation, DmarcPolicy, DmarcRecord,
 };
-pub use dns::{DnsResolver, MemoryDnsResolver};
+pub use dns::{DnsResolver, HickoryDnsResolver, MemoryDnsResolver};
 pub use error::AuthError;
 pub use spf::{evaluate_spf, SpfResult, MAX_SPF_DNS_LOOKUPS};
 

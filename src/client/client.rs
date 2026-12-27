@@ -9,7 +9,7 @@ use crate::proto::{
 };
 use crate::tls::{
     build_client_config, build_dane_client_config, build_opportunistic_client_config, PolicyEngine,
-    TlsPolicyResolver, TlsPolicySource, TlsSecurityLevel, TlsaRecord,
+    TlsPolicyMap, TlsPolicyResolver, TlsPolicySource, TlsSecurityLevel, TlsaRecord,
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info_span, warn, Instrument};
 
-use crate::client::{ClientError, MxResolver, MxTarget, SenderRelayMap};
+use crate::client::{ClientError, MxResolver, MxTarget, RelayHost, SenderRelayMap};
 
 /// Maximum SMTP reply line length (anti-DoS bound).
 const MAX_REPLY_LINE_LEN: usize = 8 * 1024;
@@ -173,6 +173,12 @@ pub struct SmtpClient {
     /// direct-MX delivery when the configured level is opportunistic
     /// (`may`/`dane`/`mta_sts`). Never consulted for relayhosts.
     tls_policy: Option<(Arc<PolicyEngine>, Arc<dyn TlsPolicyResolver>)>,
+    /// Operator per-recipient-domain TLS policy map
+    /// (`smtp_tls_policy_maps`); wins over the global level.
+    tls_policy_map: Option<Arc<TlsPolicyMap>>,
+    /// Global smarthost (`relay_host`) used when no sender-dependent
+    /// relay matches, before direct MX delivery.
+    default_relay: Option<RelayHost>,
 }
 
 impl std::fmt::Debug for SmtpClient {
@@ -182,6 +188,8 @@ impl std::fmt::Debug for SmtpClient {
             .field("dkim_enabled", &self.dkim_signer.is_some())
             .field("relay_map_enabled", &self.relay_map.is_some())
             .field("tls_policy_enabled", &self.tls_policy.is_some())
+            .field("tls_policy_map_enabled", &self.tls_policy_map.is_some())
+            .field("default_relay_enabled", &self.default_relay.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -196,6 +204,8 @@ impl SmtpClient {
             relay_map: None,
             pool: None,
             tls_policy: None,
+            tls_policy_map: None,
+            default_relay: None,
         })
     }
 
@@ -207,6 +217,8 @@ impl SmtpClient {
             relay_map: None,
             pool: None,
             tls_policy: None,
+            tls_policy_map: None,
+            default_relay: None,
         }
     }
 
@@ -244,31 +256,94 @@ impl SmtpClient {
         self
     }
 
-    /// Resolve MX records (or sender-dependent relayhost) for `recipient_domain` and attempt delivery.
+    /// Attach the operator TLS policy map (`smtp_tls_policy_maps`).
+    /// A matching entry overrides the global TLS level for that
+    /// recipient domain on direct-MX, transport, and relay delivery.
+    pub fn with_tls_policy_map(mut self, map: Arc<TlsPolicyMap>) -> Self {
+        self.tls_policy_map = Some(map);
+        self
+    }
+
+    /// Attach the global smarthost (`[outbound] relay_host` with its
+    /// AUTH/TLS terms). Sender-dependent relays still win over it.
+    pub fn with_default_relay(mut self, relay: RelayHost) -> Self {
+        self.default_relay = Some(relay);
+        self
+    }
+
+    /// Clone with a different fixed TLS level (policy already resolved;
+    /// per-domain lookups are not re-consulted).
+    pub fn with_tls_level(&self, level: TlsSecurityLevel) -> Self {
+        let mut opts = self.options.clone();
+        opts.tls_level = level;
+        Self {
+            options: opts,
+            tls_config: Arc::clone(&self.tls_config),
+            dkim_signer: self.dkim_signer.clone(),
+            relay_map: None,
+            pool: self.pool.clone(),
+            tls_policy: self.tls_policy.clone(),
+            tls_policy_map: None,
+            default_relay: None,
+        }
+    }
+
+    /// Clone configured for one relay hop: relay AUTH (when set) and
+    /// TLS level (explicit relay level, else `fallback_level`, else the
+    /// global level). Recipient-domain DANE/MTA-STS publication is not
+    /// consulted for a smarthost; operator policy-map levels are passed
+    /// in via `fallback_level` by the caller.
+    pub fn relay_client(
+        &self,
+        relay: &RelayHost,
+        fallback_level: Option<TlsSecurityLevel>,
+    ) -> Self {
+        let mut opts = self.options.clone();
+        if relay.auth.is_some() {
+            opts.auth.clone_from(&relay.auth);
+        }
+        if let Some(level) = relay.tls_level.or(fallback_level) {
+            opts.tls_level = level;
+        }
+        Self {
+            options: opts,
+            tls_config: Arc::clone(&self.tls_config),
+            dkim_signer: self.dkim_signer.clone(),
+            relay_map: None,
+            pool: self.pool.clone(),
+            tls_policy: None,
+            tls_policy_map: None,
+            default_relay: None,
+        }
+    }
+
+    /// Operator policy-map level for a recipient domain, if configured.
+    pub async fn tls_policy_level(&self, domain: &str) -> Option<TlsSecurityLevel> {
+        match &self.tls_policy_map {
+            Some(map) => map.lookup(domain).await,
+            None => None,
+        }
+    }
+
+    /// Resolve MX records (or relayhost) for `recipient_domain` and
+    /// attempt delivery. Precedence: sender-dependent relay >
+    /// global `relay_host` smarthost > direct MX. The operator TLS
+    /// policy map level for the recipient domain, when configured,
+    /// overrides the global level on every hop (a relay's own explicit
+    /// `tls_level` still wins for that hop).
     pub async fn deliver_via_mx<R: MxResolver + ?Sized>(
         &self,
         resolver: &R,
         recipient_domain: &str,
         msg: &OutboundMessage,
     ) -> Result<DeliveryReport, ClientError> {
-        // Check sender-dependent relayhost first
+        let policy_level = self.tls_policy_level(recipient_domain).await;
+
+        // 1. Sender-dependent relayhost.
         if let Some(relay_map) = &self.relay_map {
             if let Some(sender) = msg.mail_from.as_mailbox().map(ToString::to_string) {
                 if let Some(relay) = relay_map.lookup(&sender) {
-                    let mut opts = self.options.clone();
-                    if relay.auth.is_some() {
-                        opts.auth = relay.auth.clone();
-                    }
-                    let relay_client = SmtpClient {
-                        options: opts,
-                        tls_config: Arc::clone(&self.tls_config),
-                        dkim_signer: self.dkim_signer.clone(),
-                        relay_map: None,
-                        pool: self.pool.clone(),
-                        // Recipient-domain policy must not be applied to a
-                        // smarthost; the relay's own TLS terms govern.
-                        tls_policy: None,
-                    };
+                    let relay_client = self.relay_client(relay, policy_level);
                     return if relay.implicit_tls {
                         relay_client
                             .deliver_to_target_implicit_tls(&relay.target, msg)
@@ -280,6 +355,28 @@ impl SmtpClient {
             }
         }
 
+        // 2. Global smarthost.
+        if let Some(relay) = &self.default_relay {
+            let relay_client = self.relay_client(relay, policy_level);
+            return if relay.implicit_tls {
+                relay_client
+                    .deliver_to_target_implicit_tls(&relay.target, msg)
+                    .await
+            } else {
+                relay_client.deliver_to_target(&relay.target, msg).await
+            };
+        }
+
+        // 3. Direct MX. An operator policy-map level replaces the
+        // global level as the baseline for DANE/MTA-STS consultation.
+        let client;
+        let effective = match policy_level {
+            Some(level) => {
+                client = self.with_tls_level(level);
+                &client
+            }
+            None => self,
+        };
         let targets = resolver.resolve_mx(recipient_domain).await?;
         if targets.is_empty() {
             return Err(ClientError::NoMxTargets(recipient_domain.to_string()));
@@ -287,7 +384,7 @@ impl SmtpClient {
 
         let mut last_err = None;
         for target in &targets {
-            match self
+            match effective
                 .deliver_to_mx_target(recipient_domain, target, msg)
                 .await
             {
@@ -305,17 +402,20 @@ impl SmtpClient {
 
     /// Deliver to one MX target, first resolving the recipient domain's
     /// DANE/MTA-STS policy when a policy engine is attached and the
-    /// configured level consults it. A policy failure (e.g. MTA-STS
-    /// `enforce` MX mismatch) fails this target only; the caller tries the
-    /// next MX, and the queue's bounded retry policy caps total deferral.
+    /// effective level consults it. The engine's baseline is the
+    /// effective level (operator policy map wins over the global
+    /// default). A policy failure (e.g. MTA-STS `enforce` MX mismatch)
+    /// fails this target only; the caller tries the next MX, and the
+    /// queue's bounded retry policy caps total deferral.
     async fn deliver_to_mx_target(
         &self,
         recipient_domain: &str,
         target: &MxTarget,
         msg: &OutboundMessage,
     ) -> Result<DeliveryReport, ClientError> {
-        if let Some((engine, resolver)) = &self.tls_policy {
+        if let Some((_, resolver)) = &self.tls_policy {
             if self.options.tls_level.consults_policy() {
+                let engine = PolicyEngine::new(self.options.tls_level);
                 let policy = engine
                     .resolve(
                         resolver.as_ref(),
@@ -437,6 +537,8 @@ impl SmtpClient {
             pool: self.pool.clone(),
             // Policy already resolved for this target; do not re-consult.
             tls_policy: None,
+            tls_policy_map: None,
+            default_relay: None,
         };
         let dane = match &policy.source {
             TlsPolicySource::Dane(recs) => Some(recs.clone()),

@@ -263,3 +263,57 @@ impl PolicyEngine {
         })
     }
 }
+
+/// Operator TLS policy map (Postfix `smtp_tls_policy_maps`): per
+/// recipient-domain TLS security level from mailox-generated config,
+/// enforced on outbound delivery. Precedence: exact domain >
+/// `.parent.domain` (subdomains) > `*` default. A map entry wins over
+/// the global `[outbound] tls_level`; `may`/`dane`/`mta_sts` entries
+/// still consult DANE/MTA-STS publication, explicit levels
+/// (`none`/`encrypt`/`verify`/`dane_only`) are enforced as-is.
+#[derive(Debug, Clone, Default)]
+pub struct TlsPolicyMap {
+    rules: std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<String, TlsSecurityLevel>>>,
+}
+
+impl TlsPolicyMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn add_rule(&self, pattern: &str, level: TlsSecurityLevel) {
+        self.rules
+            .write()
+            .await
+            .insert(pattern.trim().to_ascii_lowercase(), level);
+    }
+
+    /// Atomically replace all rules (config reload without restart).
+    pub async fn replace_all(&self, rules: Vec<(String, TlsSecurityLevel)>) {
+        *self.rules.write().await = rules
+            .into_iter()
+            .map(|(p, l)| (p.trim().to_ascii_lowercase(), l))
+            .collect();
+    }
+
+    pub async fn is_empty(&self) -> bool {
+        self.rules.read().await.is_empty()
+    }
+
+    /// Effective operator-mandated level for a recipient domain, if any.
+    pub async fn lookup(&self, domain: &str) -> Option<TlsSecurityLevel> {
+        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let rules = self.rules.read().await;
+        if let Some(level) = rules.get(&domain) {
+            return Some(*level);
+        }
+        let mut rest = domain.as_str();
+        while let Some((_, parent)) = rest.split_once('.') {
+            if let Some(level) = rules.get(&format!(".{parent}")) {
+                return Some(*level);
+            }
+            rest = parent;
+        }
+        rules.get("*").copied()
+    }
+}

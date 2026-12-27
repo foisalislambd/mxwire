@@ -70,6 +70,22 @@ impl SrsRewriter {
         Ok(Self { config })
     }
 
+    /// Forwarding domain rewritten senders are placed under.
+    pub fn domain(&self) -> &str {
+        &self.config.domain
+    }
+
+    /// Whether `address` looks like an SRS0/SRS1 address at our domain
+    /// (a bounce returning to a forwarded sender).
+    pub fn is_srs_address(&self, address: &str) -> bool {
+        let Some((local, domain)) = address.trim().rsplit_once('@') else {
+            return false;
+        };
+        domain.eq_ignore_ascii_case(&self.config.domain)
+            && (strip_prefix_ci(local, "SRS0=").is_some()
+                || strip_prefix_ci(local, "SRS1=").is_some())
+    }
+
     /// Rewrite `sender` for outbound forwarding using today's UTC day number.
     pub fn forward(&self, sender: &str) -> Result<String, SrsError> {
         self.forward_at(sender, current_day_number())

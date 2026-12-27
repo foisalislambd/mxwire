@@ -75,8 +75,24 @@ command_timeout_secs = 60
 #   "none"     plaintext only.
 # Explicit encrypt/verify/dane_only/none are never weakened by policy.
 tls_level = "may"
-# Optional global smarthost:
+# Optional global smarthost (sender-dependent relays below win over it):
 # relay_host = "smtp.relay.example.net:587"
+# relay_username = "relay-user"
+# relay_password = "secret"
+# relay_implicit_tls = false
+# relay_tls_level = "verify"
+
+# Optional per-recipient-domain TLS policies (Postfix
+# smtp_tls_policy_maps). Pattern: domain, ".parent.domain" for
+# subdomains, or "*". Wins over the global tls_level; may/dane/mta_sts
+# still consult DANE/MTA-STS publication, explicit levels are enforced.
+# [[outbound.tls_policies]]
+# domain = "bank.example.com"
+# level = "verify"
+# [[outbound.tls_policies]]
+# domain = ".partner.example"
+# level = "encrypt"
+# Map form also works: [outbound.tls_policy_map] "example.com" = "verify"
 
 # Optional Mailcow-style sender-dependent relayhosts:
 # [[outbound.sender_relays]]
@@ -109,6 +125,38 @@ tls_level = "may"
 # automatically). Routing/sender-alias/DKIM changes reload on SIGHUP.
 # [routing.sender_aliases]
 # "alice@example.com" = ["support@example.com"]
+#
+# Transport map (Postfix transport_maps): per-recipient next hop.
+# Pattern: exact address, domain, ".parent.domain", or "*".
+# Precedence: transport > local LMTP > sender relay > global relay > MX.
+# [[routing.transports]]
+# pattern = "partner.example.com"
+# transport = "smtp:[relay.partner.example]:587"
+# [[routing.transports]]
+# pattern = "devnull@example.com"
+# transport = "discard"
+# [[routing.transports]]
+# pattern = "inspect@example.com"
+# transport = "hold:manual review"
+# Structured relay form with AUTH/TLS terms:
+# [[routing.transports]]
+# pattern = "bulk.example.com"
+# host = "smtp.sendgrid.net"
+# port = 465
+# username = "apikey"
+# password = "secret"
+# implicit_tls = true
+# tls_level = "verify"
+# String-map form also works:
+# [routing.transport_map]
+# "example.com" = "lmtp:127.0.0.1:24"
+#
+# BCC maps (invisible envelope copies, added once at acceptance):
+# always_bcc = ["archive@example.com"]
+# [routing.sender_bcc]
+# "@example.com" = ["sent-archive@example.com"]
+# [routing.recipient_bcc]
+# "support@example.com" = ["support-copy@example.com"]
 
 # Optional mxshield anti-spam filter: raw RFC 5322 POST to <base_url>/v1/scan
 # with Ip/From/Rcpt/Helo/User headers; verdict action drives
@@ -131,6 +179,30 @@ tls_level = "may"
 # second_selector = "mailox-rsa"
 # second_algorithm = "rsa"
 # second_key_path = "/etc/mxwire/dkim/example.com.mailox-rsa.key"
+
+# ARC (RFC 8617): inbound chains are verified and recorded in
+# Authentication-Results; forwarded mail (alias/Sieve redirect to an
+# external domain) is ARC-sealed. With no [arc] section the [dkim]
+# identity is reused for sealing. Dedicated identity (all four fields):
+# [arc]
+# enabled = true
+# verify_inbound = true
+# seal_forwarding = true
+# domain = "example.com"
+# selector = "arc"
+# algorithm = "ed25519"
+# key_path = "/etc/mxwire/dkim/example.com.arc.key"
+# authserv_id = "mail.example.com"
+
+# SRS (Sender Rewriting Scheme): required for SPF-safe forwarding of
+# external senders. Rewritten envelope senders use this domain (its MX
+# must point here); bounces to SRS addresses are reversed to the
+# original sender. Keep the secret stable; rotate via previous_secrets.
+# [srs]
+# domain = "mail.example.com"
+# secret_path = "/etc/mxwire/srs.secret"
+# previous_secrets = []
+# max_age_days = 21
 
 [rate_limit]
 window_secs = 60

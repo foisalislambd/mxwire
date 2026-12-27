@@ -22,7 +22,8 @@ pub use error::TlsError;
 pub use fetcher::{HickoryTlsPolicyResolver, MtaStsFetcher};
 pub use mta_sts::{CachedStsPolicy, MtaStsCache, MtaStsPolicy, StsDnsRecord, StsMode};
 pub use policy::{
-    EffectiveTlsPolicy, PolicyEngine, TlsPolicyResolver, TlsPolicySource, TlsSecurityLevel,
+    EffectiveTlsPolicy, PolicyEngine, TlsPolicyMap, TlsPolicyResolver, TlsPolicySource,
+    TlsSecurityLevel,
 };
 pub use tls_rpt::{
     TlsRptCollector, TlsRptDateRange, TlsRptFailureDetail, TlsRptFailureType, TlsRptPolicyEntry,

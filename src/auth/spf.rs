@@ -56,7 +56,7 @@ impl Qualifier {
 }
 
 /// Evaluate SPF (RFC 7208) for a connecting `client_ip` and sender `domain`.
-pub async fn evaluate_spf<R: DnsResolver>(
+pub async fn evaluate_spf<R: DnsResolver + ?Sized>(
     resolver: &R,
     client_ip: IpAddr,
     domain: &str,
@@ -65,7 +65,7 @@ pub async fn evaluate_spf<R: DnsResolver>(
     evaluate_spf_inner(resolver, client_ip, domain, &mut lookups).await
 }
 
-fn evaluate_spf_inner<'a, R: DnsResolver>(
+fn evaluate_spf_inner<'a, R: DnsResolver + ?Sized>(
     resolver: &'a R,
     client_ip: IpAddr,
     domain: &'a str,
@@ -186,7 +186,11 @@ fn evaluate_spf_inner<'a, R: DnsResolver>(
     })
 }
 
-async fn ip_matches_host<R: DnsResolver>(resolver: &R, client_ip: IpAddr, host: &str) -> bool {
+async fn ip_matches_host<R: DnsResolver + ?Sized>(
+    resolver: &R,
+    client_ip: IpAddr,
+    host: &str,
+) -> bool {
     match client_ip {
         IpAddr::V4(v4) => resolver
             .lookup_a(host)

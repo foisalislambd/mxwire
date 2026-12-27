@@ -165,6 +165,9 @@ pub struct RelayHost {
     pub target: MxTarget,
     pub auth: Option<AuthCredentials>,
     pub implicit_tls: bool,
+    /// Explicit TLS level for this relay hop; `None` = global level
+    /// (or recipient-domain policy map when one matches).
+    pub tls_level: Option<crate::tls::TlsSecurityLevel>,
 }
 
 /// Lookup table mapping exact sender addresses (`alice@example.com`) or sender domains
