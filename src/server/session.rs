@@ -615,41 +615,38 @@ where
                     }
                 };
                 if let Some(srs_result) = srs_verdict {
-                    match srs_result {
-                        Ok(Some(original)) => {
-                            resolved_recipients.push(original);
-                            // Fall through to the state machine with the
-                            // recipient accepted.
-                            match sm.handle_command(cmd) {
-                                TransitionAction::Reply(reply) => {
-                                    if write_reply(reader.get_mut(), &reply, cmd_timeout)
-                                        .await
-                                        .is_err()
-                                    {
-                                        return LoopExit::Done;
-                                    }
+                    if let Ok(Some(original)) = srs_result {
+                        resolved_recipients.push(original);
+                        // Fall through to the state machine with the
+                        // recipient accepted.
+                        match sm.handle_command(cmd) {
+                            TransitionAction::Reply(reply) => {
+                                if write_reply(reader.get_mut(), &reply, cmd_timeout)
+                                    .await
+                                    .is_err()
+                                {
+                                    return LoopExit::Done;
                                 }
-                                _ => return LoopExit::Done,
                             }
-                            continue;
+                            _ => return LoopExit::Done,
                         }
-                        _ => {
-                            if write_reply(
-                                reader.get_mut(),
-                                &SmtpReply::perm_fail(
-                                    550,
-                                    EnhancedStatusCode(5, 1, 1),
-                                    "Invalid or expired SRS bounce address",
-                                ),
-                                cmd_timeout,
-                            )
-                            .await
-                            .is_err()
-                            {
-                                return LoopExit::Done;
-                            }
-                            continue;
+                        continue;
+                    } else {
+                        if write_reply(
+                            reader.get_mut(),
+                            &SmtpReply::perm_fail(
+                                550,
+                                EnhancedStatusCode(5, 1, 1),
+                                "Invalid or expired SRS bounce address",
+                            ),
+                            cmd_timeout,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return LoopExit::Done;
                         }
+                        continue;
                     }
                 }
                 match deps

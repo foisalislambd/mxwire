@@ -59,9 +59,9 @@ pub fn own_authentication_results(raw_message: &[u8], authserv_id: &str) -> Opti
 
 fn split_message(raw: &[u8]) -> (&[u8], &[u8]) {
     if let Some(pos) = find(raw, b"\r\n\r\n") {
-        (&raw[..pos + 2], &raw[pos + 2..])
+        (&raw[..=pos + 1], &raw[pos + 2..])
     } else if let Some(pos) = find(raw, b"\n\n") {
-        (&raw[..pos + 1], &raw[pos + 1..])
+        (&raw[..=pos], &raw[pos + 1..])
     } else {
         (raw, b"")
     }
@@ -80,7 +80,7 @@ fn split_fields(headers: &[u8]) -> Vec<&[u8]> {
     while i < headers.len() {
         if headers[i] == b'\n' {
             let next = i + 1;
-            let continuation = matches!(headers.get(next), Some(b' ') | Some(b'\t'));
+            let continuation = matches!(headers.get(next), Some(b' ' | b'\t'));
             if !continuation && next > start {
                 fields.push(&headers[start..next]);
                 start = next;

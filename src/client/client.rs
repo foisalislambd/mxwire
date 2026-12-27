@@ -300,7 +300,7 @@ impl SmtpClient {
     ) -> Self {
         let mut opts = self.options.clone();
         if relay.auth.is_some() {
-            opts.auth = relay.auth.clone();
+            opts.auth.clone_from(&relay.auth);
         }
         if let Some(level) = relay.tls_level.or(fallback_level) {
             opts.tls_level = level;

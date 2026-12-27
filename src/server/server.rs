@@ -440,7 +440,8 @@ impl SmtpServer {
                     let session_shutdown = shutdown.clone();
                     active_tasks.spawn(async move {
                         let _global_permit = permit;
-                        handle_connection(stream, peer_ip, deps, session_shutdown).await;
+                        Box::pin(handle_connection(stream, peer_ip, deps, session_shutdown))
+                            .await;
                     });
                 }
                 _ = shutdown.changed() => {

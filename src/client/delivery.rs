@@ -119,8 +119,8 @@ impl RoutingDeliveryHandler {
             return sender.to_string();
         }
         let srs = self.srs.read().ok().and_then(|g| g.clone());
-        match srs {
-            Some(rewriter) => match rewriter.forward(sender) {
+        if let Some(rewriter) = srs {
+            match rewriter.forward(sender) {
                 Ok(rewritten) => {
                     if rewritten != sender {
                         info!(from = %sender, to = %rewritten, "SRS envelope rewrite for forwarded mail");
@@ -131,14 +131,13 @@ impl RoutingDeliveryHandler {
                     warn!(sender = %sender, error = %e, "SRS rewrite failed; forwarding with original sender");
                     sender.to_string()
                 }
-            },
-            None => {
-                warn!(
-                    sender = %sender,
-                    "forwarding external sender without SRS configured ([srs] section); SPF will likely fail at the next hop"
-                );
-                sender.to_string()
             }
+        } else {
+            warn!(
+                sender = %sender,
+                "forwarding external sender without SRS configured ([srs] section); SPF will likely fail at the next hop"
+            );
+            sender.to_string()
         }
     }
 

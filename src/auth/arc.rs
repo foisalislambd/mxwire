@@ -205,22 +205,19 @@ fn collect_sets(headers: &[RawHeader]) -> Result<Vec<ArcSet>, String> {
 }
 
 fn parse_instance(value: &str) -> Option<u32> {
-    for part in value.split(';') {
-        let part = part.trim();
-        if let Some(rest) = part.strip_prefix("i=").or_else(|| part.strip_prefix("I=")) {
-            return rest.trim().parse::<u32>().ok().filter(|i| *i >= 1);
-        }
-        // i= must be the first tag/field.
-        return None;
-    }
-    None
+    // i= must be the first tag/field.
+    let part = value.split(';').next()?.trim();
+    let rest = part
+        .strip_prefix("i=")
+        .or_else(|| part.strip_prefix("I="))?;
+    rest.trim().parse::<u32>().ok().filter(|i| *i >= 1)
 }
 
 /// Highest ARC instance present (0 when the message carries no ARC set).
 pub fn arc_instance_count(raw_message: &[u8]) -> u32 {
     let (headers_raw, _) = split_headers_and_body(raw_message);
     let headers = parse_raw_headers(headers_raw);
-    collect_sets(&headers).map_or(0, |sets| sets.len() as u32)
+    collect_sets(&headers).map_or(0, |sets| u32::try_from(sets.len()).unwrap_or(u32::MAX))
 }
 
 /// Whether the message carries any ARC header at all.
@@ -309,7 +306,7 @@ pub async fn verify_arc<R: DnsResolver + ?Sized>(resolver: &R, raw_message: &[u8
         .map(|d| d.trim().to_ascii_lowercase())
         .unwrap_or_default();
     ArcResult::Pass {
-        instances: sets.len() as u32,
+        instances: u32::try_from(sets.len()).unwrap_or(u32::MAX),
         domain,
     }
 }
@@ -506,7 +503,7 @@ impl ArcSigner {
         let (headers_raw, body_raw) = split_headers_and_body(raw_message);
         let headers = parse_raw_headers(headers_raw);
         let existing = collect_sets(&headers).unwrap_or_default();
-        let instance = existing.len() as u32 + 1;
+        let instance = u32::try_from(existing.len()).unwrap_or(u32::MAX - 1) + 1;
         let cv = if instance == 1 { "none" } else { cv };
         let timestamp = chrono::Utc::now().timestamp();
         let alg = self.key.algorithm_name();
