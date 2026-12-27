@@ -350,7 +350,7 @@ async fn routing_handler_discard_error_hold_transports() {
             ),
         ])
         .await;
-    let handler = routing_handler(transports, None, None, Arc::new(MemoryDnsResolver::new())).await;
+    let handler = routing_handler(transports, None, None, Arc::new(MemoryDnsResolver::new()));
 
     assert_eq!(
         handler
@@ -398,8 +398,7 @@ async fn routing_handler_forwards_with_srs_and_arc_seal() {
         Some(Arc::new(srs)),
         Some(Arc::new(arc)),
         Arc::clone(&dns),
-    )
-    .await;
+    );
 
     // Inbound forward: external sender, our recorded auth results.
     let body = format!(
@@ -455,7 +454,7 @@ async fn routing_handler_submission_gets_no_srs_or_arc() {
     let dns = Arc::new(MemoryDnsResolver::new());
     let arc = ArcSigner::new("example.org", "mail", "mail.example.org", key);
     let srs = SrsRewriter::new(SrsConfig::new("mail.example.org", "srs-test-secret")).unwrap();
-    let handler = routing_handler(transports, Some(Arc::new(srs)), Some(Arc::new(arc)), dns).await;
+    let handler = routing_handler(transports, Some(Arc::new(srs)), Some(Arc::new(arc)), dns);
 
     let outcome = handler
         .deliver(
@@ -504,8 +503,12 @@ async fn scheduler_hold_transport_parks_message() {
             },
         )
         .await;
-    let handler =
-        Arc::new(routing_handler(transports, None, None, Arc::new(MemoryDnsResolver::new())).await);
+    let handler = Arc::new(routing_handler(
+        transports,
+        None,
+        None,
+        Arc::new(MemoryDnsResolver::new()),
+    ));
     let scheduler = QueueScheduler::new(
         Arc::clone(&store),
         handler,
@@ -718,7 +721,7 @@ async fn smtp_inbound_strips_forged_headers_and_records_arc_result() {
         String::from_utf8_lossy(&sealed)
     );
 
-    let server = start_server(Arc::clone(&dns), None, Arc::new(BccMap::new())).await;
+    let server = start_server(Arc::clone(&dns), None, Arc::new(BccMap::new()));
     let replies = smtp_dialogue(
         server.addr,
         &[
