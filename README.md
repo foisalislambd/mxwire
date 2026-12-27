@@ -5,6 +5,8 @@
 [![CI](https://github.com/foisalislambd/mxwire/actions/workflows/ci.yml/badge.svg)](https://github.com/foisalislambd/mxwire/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+Current release: **0.2.6**. Apache-2.0 only.
+
 **mxwire** is a fast, modern, async Rust SMTP Mail Transfer Agent (MTA) built with `#![forbid(unsafe_code)]`. It handles inbound MX reception, authenticated client submission, persistent disk-backed mail queuing with exponential backoff, outbound MX and LMTP delivery, DKIM signing (Ed25519 & RSA), ARC sealing/verification, SRS forwarding rewrites, and strict transport security via MTA-STS and DANE.
 
 **Replaces:** Postfix (and the submission/queue/DKIM-signing parts of a classic Mailcow-style stack).
