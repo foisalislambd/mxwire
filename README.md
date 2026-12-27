@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/mxwire.svg)](https://crates.io/crates/mxwire)
 [![Docs.rs](https://docs.rs/mxwire/badge.svg)](https://docs.rs/mxwire)
 [![CI](https://github.com/foisalislambd/mxwire/actions/workflows/ci.yml/badge.svg)](https://github.com/foisalislambd/mxwire/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 **mxwire** is a fast, modern, async Rust SMTP Mail Transfer Agent (MTA) built with `#![forbid(unsafe_code)]`. It handles inbound MX reception, authenticated client submission, persistent disk-backed mail queuing with exponential backoff, outbound MX and LMTP delivery, DKIM signing (Ed25519 & RSA), and strict transport security via MTA-STS and DANE.
 
@@ -207,9 +207,5 @@ Mailox is built as five focused, standalone Rust engines that work together or i
 
 ## License
 
-Dual-licensed under either of:
-
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
-
-at your option.
+Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE) or
+<https://www.apache.org/licenses/LICENSE-2.0>).
