@@ -5,8 +5,8 @@
 mod config;
 mod error;
 mod greylist;
-mod headers;
 mod guard;
+mod headers;
 mod hooks;
 mod metrics;
 mod milter;
@@ -22,11 +22,11 @@ pub use config::{
     ServerConfig, TrustedNetwork, TrustedProxy,
 };
 pub use error::ServerError;
-pub use headers::{own_authentication_results, strip_forged_headers};
 pub use greylist::{GreylistConfig, GreylistVerdict, Greylister};
 pub use guard::{
     ConnectionGuard, ConnectionGuardConfig, ConnectionRejectReason, IpConnectionPermit,
 };
+pub use headers::{own_authentication_results, strip_forged_headers};
 pub use hooks::{
     AuthBackendAdapter, Authenticator, EnvelopeContext, MailSink, MessageFilter,
     MessageFilterVerdict, MxShieldHttpFilter, NoopSpamFilter, QueueMailSink,
@@ -115,11 +115,8 @@ mod tests {
     #[tokio::test]
     async fn transport_map_precedence_and_rules() {
         let map = TransportMap::new();
-        map.add_rule(
-            "*",
-            TransportTarget::smtp_relay("relay.default", 25),
-        )
-        .await;
+        map.add_rule("*", TransportTarget::smtp_relay("relay.default", 25))
+            .await;
         map.add_rule(
             ".example.com",
             TransportTarget::smtp_relay("sub.relay", 2525),

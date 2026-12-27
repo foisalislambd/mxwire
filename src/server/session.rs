@@ -4,8 +4,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use crate::auth::{
-    evaluate_spf, generate_cram_md5_challenge, has_arc_headers, parse_xoauth2_payload,
-    verify_arc, verify_dkim_all, ArcResult, DkimResult, DnsResolver,
+    evaluate_spf, generate_cram_md5_challenge, has_arc_headers, parse_xoauth2_payload, verify_arc,
+    verify_dkim_all, ArcResult, DkimResult, DnsResolver,
 };
 use crate::client::SharedSrs;
 use crate::proto::{
@@ -27,9 +27,9 @@ use uuid::Uuid;
 use crate::auth::DkimSigner;
 use crate::server::{
     strip_forged_headers, Authenticator, BareNewlinePolicy, BccMap, ConnectionGuard,
-    ConnectionRejectReason, EnvelopeContext, GreylistVerdict, Greylister, ListenerMode,
-    MailSink, RecipientValidator, RecipientVerdict, ServerConfig, ServerMetrics,
-    SlidingWindowRateLimiter, SpamFilterHook, SpamVerdict, TrustedNetwork, TrustedProxy,
+    ConnectionRejectReason, EnvelopeContext, GreylistVerdict, Greylister, ListenerMode, MailSink,
+    RecipientValidator, RecipientVerdict, ServerConfig, ServerMetrics, SlidingWindowRateLimiter,
+    SpamFilterHook, SpamVerdict, TrustedNetwork, TrustedProxy,
 };
 
 const SMUGGLING_REJECT_MSG: &str = "Bare LF/CR not allowed (SMTP smuggling protection)";
@@ -1589,14 +1589,8 @@ where
                 });
                 if has_arc || forwards_external {
                     Some(
-                        evaluate_inbound_auth(
-                            resolver.as_ref(),
-                            peer_ip,
-                            &ctx,
-                            &body,
-                            has_arc,
-                        )
-                        .await,
+                        evaluate_inbound_auth(resolver.as_ref(), peer_ip, &ctx, &body, has_arc)
+                            .await,
                     )
                 } else {
                     None
@@ -1623,7 +1617,11 @@ where
     final_body.extend_from_slice(received_header.as_bytes());
     if let Some(results) = &auth_results {
         final_body.extend_from_slice(
-            format!("Authentication-Results: {}; {results}\r\n", deps.authserv_id).as_bytes(),
+            format!(
+                "Authentication-Results: {}; {results}\r\n",
+                deps.authserv_id
+            )
+            .as_bytes(),
         );
     }
     final_body.extend_from_slice(&body);

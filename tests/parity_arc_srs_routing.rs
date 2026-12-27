@@ -13,8 +13,8 @@ use mxwire::auth::{
     RsaDkimKeyPair,
 };
 use mxwire::client::{
-    ClientConfigOptions, LmtpClient, MxTarget, OutboundMessage, RoutingDeliveryHandler,
-    SmtpClient, StaticMxResolver,
+    ClientConfigOptions, LmtpClient, MxTarget, OutboundMessage, RoutingDeliveryHandler, SmtpClient,
+    StaticMxResolver,
 };
 use mxwire::proto::{ForwardPath, ReversePath};
 use mxwire::queue::{
@@ -64,7 +64,11 @@ async fn arc_seal_verify_chain_and_tamper_detection() {
     // Second intermediary seals over the first: i=2, cv=pass.
     let signer2 = ArcSigner::new("example.org", "mail", "mail.example.org", key2);
     let sealed2 = signer2
-        .seal_verified(&dns, &sealed1, "arc=pass; spf=fail smtp.mailfrom=origin.example.com")
+        .seal_verified(
+            &dns,
+            &sealed1,
+            "arc=pass; spf=fail smtp.mailfrom=origin.example.com",
+        )
         .await
         .unwrap();
     let text2 = String::from_utf8_lossy(&sealed2);
@@ -157,8 +161,10 @@ async fn routing_maps_parse_precedence_and_bcc_expand() {
 
     let tls = TlsPolicyMap::new();
     tls.add_rule("*", TlsSecurityLevel::May).await;
-    tls.add_rule(".example.com", TlsSecurityLevel::Encrypt).await;
-    tls.add_rule("bank.example.com", TlsSecurityLevel::Verify).await;
+    tls.add_rule(".example.com", TlsSecurityLevel::Encrypt)
+        .await;
+    tls.add_rule("bank.example.com", TlsSecurityLevel::Verify)
+        .await;
     assert_eq!(
         tls.lookup("bank.example.com").await,
         Some(TlsSecurityLevel::Verify)
@@ -167,10 +173,7 @@ async fn routing_maps_parse_precedence_and_bcc_expand() {
         tls.lookup("mail.example.com").await,
         Some(TlsSecurityLevel::Encrypt)
     );
-    assert_eq!(
-        tls.lookup("other.org").await,
-        Some(TlsSecurityLevel::May)
-    );
+    assert_eq!(tls.lookup("other.org").await, Some(TlsSecurityLevel::May));
 
     let bcc = BccMap::new();
     bcc.replace_all(
@@ -188,7 +191,10 @@ async fn routing_maps_parse_precedence_and_bcc_expand() {
     let expanded = bcc
         .expand(
             "alice@example.org",
-            &["bob@example.org".to_string(), "archive@example.org".to_string()],
+            &[
+                "bob@example.org".to_string(),
+                "archive@example.org".to_string(),
+            ],
         )
         .await;
     assert_eq!(
@@ -245,10 +251,7 @@ async fn spawn_capture_server() -> (SocketAddr, mpsc::UnboundedReceiver<Captured
                     if in_data {
                         if line == ".\r\n" {
                             in_data = false;
-                            let _ = reader
-                                .get_mut()
-                                .write_all(b"250 2.0.0 Ok queued\r\n")
-                                .await;
+                            let _ = reader.get_mut().write_all(b"250 2.0.0 Ok queued\r\n").await;
                             let _ = tx.send(std::mem::take(&mut cap));
                         } else {
                             cap.data.push_str(&line);
@@ -347,17 +350,14 @@ async fn routing_handler_discard_error_hold_transports() {
             ),
         ])
         .await;
-    let handler = routing_handler(
-        transports,
-        None,
-        None,
-        Arc::new(MemoryDnsResolver::new()),
-    )
-    .await;
+    let handler = routing_handler(transports, None, None, Arc::new(MemoryDnsResolver::new())).await;
 
     assert_eq!(
         handler
-            .deliver(&queued("a@origin.example", &["devnull@example.org"], None), RAW)
+            .deliver(
+                &queued("a@origin.example", &["devnull@example.org"], None),
+                RAW
+            )
             .await,
         DeliveryOutcome::Delivered
     );
@@ -408,7 +408,11 @@ async fn routing_handler_forwards_with_srs_and_arc_seal() {
     );
     let outcome = handler
         .deliver(
-            &queued("alice@origin.example.com", &["carol@remote.example.net"], None),
+            &queued(
+                "alice@origin.example.com",
+                &["carol@remote.example.net"],
+                None,
+            ),
             body.as_bytes(),
         )
         .await;
@@ -426,7 +430,8 @@ async fn routing_handler_forwards_with_srs_and_arc_seal() {
     assert!(cap.data.contains("ARC-Seal: i=1;"), "{}", cap.data);
     assert!(cap.data.contains("cv=none"), "{}", cap.data);
     assert!(
-        cap.data.contains("ARC-Authentication-Results: i=1; mail.example.org; arc=none; spf=pass"),
+        cap.data
+            .contains("ARC-Authentication-Results: i=1; mail.example.org; arc=none; spf=pass"),
         "{}",
         cap.data
     );
@@ -450,13 +455,7 @@ async fn routing_handler_submission_gets_no_srs_or_arc() {
     let dns = Arc::new(MemoryDnsResolver::new());
     let arc = ArcSigner::new("example.org", "mail", "mail.example.org", key);
     let srs = SrsRewriter::new(SrsConfig::new("mail.example.org", "srs-test-secret")).unwrap();
-    let handler = routing_handler(
-        transports,
-        Some(Arc::new(srs)),
-        Some(Arc::new(arc)),
-        dns,
-    )
-    .await;
+    let handler = routing_handler(transports, Some(Arc::new(srs)), Some(Arc::new(arc)), dns).await;
 
     let outcome = handler
         .deliver(
@@ -473,7 +472,11 @@ async fn routing_handler_submission_gets_no_srs_or_arc() {
         .await
         .unwrap()
         .unwrap();
-    assert!(cap.mail_from.contains("alice@example.org"), "{}", cap.mail_from);
+    assert!(
+        cap.mail_from.contains("alice@example.org"),
+        "{}",
+        cap.mail_from
+    );
     assert!(!cap.mail_from.contains("SRS0="), "{}", cap.mail_from);
     assert!(!cap.data.contains("ARC-Seal:"), "{}", cap.data);
 }
@@ -501,9 +504,8 @@ async fn scheduler_hold_transport_parks_message() {
             },
         )
         .await;
-    let handler = Arc::new(
-        routing_handler(transports, None, None, Arc::new(MemoryDnsResolver::new())).await,
-    );
+    let handler =
+        Arc::new(routing_handler(transports, None, None, Arc::new(MemoryDnsResolver::new())).await);
     let scheduler = QueueScheduler::new(
         Arc::clone(&store),
         handler,
@@ -551,12 +553,10 @@ async fn tls_policy_map_enforced_on_mx_delivery() {
     };
     // verify: fake MX offers no STARTTLS -> delivery must fail, not
     // fall back to plaintext.
-    assert!(
-        client
-            .deliver_via_mx(&resolver, "remote.example.net", &msg)
-            .await
-            .is_err()
-    );
+    assert!(client
+        .deliver_via_mx(&resolver, "remote.example.net", &msg)
+        .await
+        .is_err());
 
     // Relax the map entry to may: plaintext delivery succeeds.
     policy_map
@@ -673,32 +673,19 @@ async fn smtp_dialogue(addr: SocketAddr, commands: &[&str], data: Option<&str>) 
     let stream = TcpStream::connect(addr).await.unwrap();
     let mut reader = BufReader::new(stream);
     let mut replies = Vec::new();
-    let mut read_reply = |reader: &mut BufReader<TcpStream>| async move {
-        let mut lines = Vec::new();
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            let done = line.len() >= 4 && line.as_bytes()[3] == b' ';
-            lines.push(line.trim_end().to_string());
-            if done {
-                break;
-            }
-        }
-        lines.join("\n")
-    };
-    replies.push(read_reply(&mut reader).await);
+    replies.push(read_smtp_reply(&mut reader).await);
     for cmd in commands {
         reader
             .get_mut()
             .write_all(format!("{cmd}\r\n").as_bytes())
             .await
             .unwrap();
-        replies.push(read_reply(&mut reader).await);
+        replies.push(read_smtp_reply(&mut reader).await);
         if cmd.eq_ignore_ascii_case("DATA") {
             if let Some(data) = data {
                 reader.get_mut().write_all(data.as_bytes()).await.unwrap();
                 reader.get_mut().write_all(b".\r\n").await.unwrap();
-                replies.push(read_reply(&mut reader).await);
+                replies.push(read_smtp_reply(&mut reader).await);
             }
         }
     }
@@ -715,15 +702,15 @@ async fn smtp_inbound_strips_forged_headers_and_records_arc_result() {
         list_key.dns_txt_record(),
     )
     .await;
-    dns.add_txt(
-        "origin.example.com",
-        "v=spf1 ip4:127.0.0.0/8 -all",
-    )
-    .await;
-    let list_signer =
-        ArcSigner::new("lists.example.net", "arc", "mx.lists.example.net", list_key);
+    dns.add_txt("origin.example.com", "v=spf1 ip4:127.0.0.0/8 -all")
+        .await;
+    let list_signer = ArcSigner::new("lists.example.net", "arc", "mx.lists.example.net", list_key);
     let sealed = list_signer
-        .seal_with_cv(RAW, "spf=pass smtp.mailfrom=origin.example.com; arc=none", "none")
+        .seal_with_cv(
+            RAW,
+            "spf=pass smtp.mailfrom=origin.example.com; arc=none",
+            "none",
+        )
         .unwrap();
     // Attacker prepends forged trust headers.
     let forged = format!(
@@ -745,7 +732,9 @@ async fn smtp_inbound_strips_forged_headers_and_records_arc_result() {
     )
     .await;
     assert!(
-        replies.iter().any(|r| r.starts_with("250") && r.contains("Queued")),
+        replies
+            .iter()
+            .any(|r| r.starts_with("250") && r.contains("Queued")),
         "{replies:?}"
     );
 
@@ -767,9 +756,8 @@ async fn smtp_inbound_strips_forged_headers_and_records_arc_result() {
 
 #[tokio::test]
 async fn smtp_srs_bounce_recipient_reversed_bad_rejected() {
-    let srs = Arc::new(
-        SrsRewriter::new(SrsConfig::new("mail.example.org", "srs-test-secret")).unwrap(),
-    );
+    let srs =
+        Arc::new(SrsRewriter::new(SrsConfig::new("mail.example.org", "srs-test-secret")).unwrap());
     let srs_addr = srs.forward("alice@origin.example.com").unwrap();
     let server = start_server(
         Arc::new(MemoryDnsResolver::new()),
@@ -790,10 +778,7 @@ async fn smtp_srs_bounce_recipient_reversed_bad_rejected() {
         Some("From: MAILER-DAEMON@remote.example.net\r\nTo: bounce\r\nSubject: Undeliverable\r\n\r\nfailed\r\n"),
     )
     .await;
-    assert!(
-        replies.iter().any(|r| r.contains("Queued")),
-        "{replies:?}"
-    );
+    assert!(replies.iter().any(|r| r.contains("Queued")), "{replies:?}");
     let queued = server.store.list().await.unwrap();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].recipients, vec!["alice@origin.example.com"]);
@@ -812,10 +797,7 @@ async fn smtp_srs_bounce_recipient_reversed_bad_rejected() {
         None,
     )
     .await;
-    assert!(
-        replies.iter().any(|r| r.starts_with("550")),
-        "{replies:?}"
-    );
+    assert!(replies.iter().any(|r| r.starts_with("550")), "{replies:?}");
 
     let _ = server.shutdown.send(true);
     let _ = server.handle.await;
@@ -836,8 +818,7 @@ async fn smtp_submission_strips_self_results_and_adds_bcc() {
     .await;
     let server = start_server(Arc::new(MemoryDnsResolver::new()), None, bcc).await;
 
-    let auth = base64::engine::general_purpose::STANDARD
-        .encode("\0alice@example.org\0secret-pw");
+    let auth = base64::engine::general_purpose::STANDARD.encode("\0alice@example.org\0secret-pw");
     let data = "X-MxShield-Status: forged\r\nAuthentication-Results: mail.example.org; spf=pass\r\nFrom: alice@example.org\r\nTo: carol@remote.example.net\r\nSubject: Hi\r\n\r\nbody\r\n";
     let replies = smtp_dialogue(
         server.addr,
@@ -852,10 +833,7 @@ async fn smtp_submission_strips_self_results_and_adds_bcc() {
         Some(data),
     )
     .await;
-    assert!(
-        replies.iter().any(|r| r.contains("Queued")),
-        "{replies:?}"
-    );
+    assert!(replies.iter().any(|r| r.contains("Queued")), "{replies:?}");
     let queued = server.store.list().await.unwrap();
     assert_eq!(queued.len(), 1);
     let mut rcpts = queued[0].recipients.clone();
@@ -879,4 +857,18 @@ async fn smtp_submission_strips_self_results_and_adds_bcc() {
 
     let _ = server.shutdown.send(true);
     let _ = server.handle.await;
+}
+
+async fn read_smtp_reply(reader: &mut BufReader<TcpStream>) -> String {
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let done = line.len() >= 4 && line.as_bytes()[3] == b' ';
+        lines.push(line);
+        if done {
+            break;
+        }
+    }
+    lines.join("\n")
 }

@@ -332,7 +332,10 @@ pub fn parse_transport_target(value: &str) -> Result<TransportTarget, String> {
             if let Some((host, tail)) = stripped.split_once(']') {
                 let port = tail
                     .strip_prefix(':')
-                    .map(|p| p.parse::<u16>().map_err(|_| format!("bad port in '{value}'")))
+                    .map(|p| {
+                        p.parse::<u16>()
+                            .map_err(|_| format!("bad port in '{value}'"))
+                    })
                     .transpose()?
                     .unwrap_or(default_port);
                 return Ok((host.to_string(), port));

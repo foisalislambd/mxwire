@@ -21,9 +21,7 @@ use crate::client::{
 };
 use crate::proto::{ForwardPath, ReversePath};
 use crate::queue::{DeliveryHandler, DeliveryOutcome, QueuedMessage};
-use crate::server::{
-    own_authentication_results, SrsRewriter, TransportMap, TransportTarget,
-};
+use crate::server::{own_authentication_results, SrsRewriter, TransportMap, TransportTarget};
 
 /// Shared, reloadable SRS handle (server + delivery handler).
 pub type SharedSrs = Arc<RwLock<Option<Arc<SrsRewriter>>>>;
@@ -159,9 +157,7 @@ impl RoutingDeliveryHandler {
         let results = own_authentication_results(body, &self.authserv_id);
         let sealed = match (&self.arc_resolver, &results) {
             (Some(resolver), Some(results)) => {
-                signer
-                    .seal_verified(resolver.as_ref(), body, results)
-                    .await
+                signer.seal_verified(resolver.as_ref(), body, results).await
             }
             (Some(resolver), None) => {
                 // No recorded results (e.g. queued before ARC was
@@ -280,9 +276,8 @@ impl DeliveryHandler for RoutingDeliveryHandler {
             if sender.is_empty() {
                 Ok(ReversePath::Null)
             } else {
-                ReversePath::parse(&format!("<{sender}>")).map_err(|e| {
-                    DeliveryOutcome::PermanentFailure(format!("invalid sender: {e}"))
-                })
+                ReversePath::parse(&format!("<{sender}>"))
+                    .map_err(|e| DeliveryOutcome::PermanentFailure(format!("invalid sender: {e}")))
             }
         };
         let local_from = match parse_sender(&message.sender) {

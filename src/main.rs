@@ -18,8 +18,8 @@ use mxwire::client::{
 use mxwire::queue::{BounceHandler, FsQueueStore, QueueScheduler, QueueStore};
 use mxwire::server::{
     AuthBackendAdapter, BccMap, MxShieldHttpFilter, ObservabilityServer, QueueMailSink,
-    RecipientValidator, SlidingWindowRateLimiter, SmtpServer, SrsConfig, SrsRewriter,
-    TransportMap, TrustedNetwork, TrustedProxy, VirtualRouter,
+    RecipientValidator, SlidingWindowRateLimiter, SmtpServer, SrsConfig, SrsRewriter, TransportMap,
+    TrustedNetwork, TrustedProxy, VirtualRouter,
 };
 use mxwire::tls::{
     build_server_config_from_files, HickoryTlsPolicyResolver, MtaStsCache, MtaStsPolicy,

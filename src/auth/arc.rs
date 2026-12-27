@@ -139,7 +139,11 @@ fn body_canon(body: &[u8], mode: &str) -> Vec<u8> {
 fn canon_modes(c_tag: Option<&String>) -> (String, String) {
     let c = c_tag.map_or("relaxed/relaxed", String::as_str);
     let mut parts = c.split('/');
-    let header = parts.next().unwrap_or("relaxed").trim().to_ascii_lowercase();
+    let header = parts
+        .next()
+        .unwrap_or("relaxed")
+        .trim()
+        .to_ascii_lowercase();
     let body = parts
         .next()
         .unwrap_or("relaxed")
@@ -182,11 +186,8 @@ fn collect_sets(headers: &[RawHeader]) -> Result<Vec<ArcSet>, String> {
         .unwrap_or(0);
     for i in 1..=max_i {
         let pick = |v: &[(u32, RawHeader)], what: &str| -> Result<RawHeader, String> {
-            let found: Vec<&RawHeader> = v
-                .iter()
-                .filter(|(n, _)| *n == i)
-                .map(|(_, h)| h)
-                .collect();
+            let found: Vec<&RawHeader> =
+                v.iter().filter(|(n, _)| *n == i).map(|(_, h)| h).collect();
             match found.len() {
                 1 => Ok(found[0].clone()),
                 0 => Err(format!("ARC set i={i} missing {what}")),
@@ -206,10 +207,7 @@ fn collect_sets(headers: &[RawHeader]) -> Result<Vec<ArcSet>, String> {
 fn parse_instance(value: &str) -> Option<u32> {
     for part in value.split(';') {
         let part = part.trim();
-        if let Some(rest) = part
-            .strip_prefix("i=")
-            .or_else(|| part.strip_prefix("I="))
-        {
+        if let Some(rest) = part.strip_prefix("i=").or_else(|| part.strip_prefix("I=")) {
             return rest.trim().parse::<u32>().ok().filter(|i| *i >= 1);
         }
         // i= must be the first tag/field.
@@ -572,12 +570,8 @@ impl ArcSigner {
         }
         seal_input.extend(header_canon(&aar, "relaxed"));
         seal_input.extend(header_canon(&ams, "relaxed"));
-        seal_input
-            .extend(canonicalize_header_relaxed("arc-seal", &seal_without_b).into_bytes());
-        let seal_value = format!(
-            "{seal_without_b}{}",
-            self.key.sign_canonical(&seal_input)
-        );
+        seal_input.extend(canonicalize_header_relaxed("arc-seal", &seal_without_b).into_bytes());
+        let seal_value = format!("{seal_without_b}{}", self.key.sign_canonical(&seal_input));
 
         let mut out = Vec::with_capacity(raw_message.len() + 1024);
         out.extend(format!("ARC-Seal: {seal_value}\r\n").into_bytes());

@@ -229,10 +229,8 @@ impl DkimSigningKey {
             }
             Self::Rsa(kp) => {
                 let signing_key = RsaSigningKey::<rsa::sha2::Sha256>::new(kp.private_key.clone());
-                let sig = signing_key.sign_with_rng(
-                    &mut rsa::rand_core::UnwrapErr(getrandom::SysRng),
-                    input,
-                );
+                let sig = signing_key
+                    .sign_with_rng(&mut rsa::rand_core::UnwrapErr(getrandom::SysRng), input);
                 B64.encode(sig.to_bytes())
             }
         }
@@ -493,7 +491,10 @@ pub async fn verify_dkim<R: DnsResolver + ?Sized>(resolver: &R, raw_message: &[u
 /// Verify every `DKIM-Signature` header in an RFC 5322 message (dual
 /// Ed25519 + RSA signing produces two), one result per header in message
 /// order. Empty when the message carries no signature.
-pub async fn verify_dkim_all<R: DnsResolver + ?Sized>(resolver: &R, raw_message: &[u8]) -> Vec<DkimResult> {
+pub async fn verify_dkim_all<R: DnsResolver + ?Sized>(
+    resolver: &R,
+    raw_message: &[u8],
+) -> Vec<DkimResult> {
     let (headers_raw, body_raw) = split_headers_and_body(raw_message);
     let parsed_headers = parse_headers(headers_raw);
 

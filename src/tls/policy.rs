@@ -273,9 +273,7 @@ impl PolicyEngine {
 /// (`none`/`encrypt`/`verify`/`dane_only`) are enforced as-is.
 #[derive(Debug, Clone, Default)]
 pub struct TlsPolicyMap {
-    rules: std::sync::Arc<
-        tokio::sync::RwLock<std::collections::HashMap<String, TlsSecurityLevel>>,
-    >,
+    rules: std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<String, TlsSecurityLevel>>>,
 }
 
 impl TlsPolicyMap {

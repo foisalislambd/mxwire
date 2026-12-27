@@ -173,31 +173,48 @@ impl DnsResolver for HickoryDnsResolver {
             // NXDOMAIN / no data is a definitive empty answer, not a
             // transient failure: callers treat it as "no record".
             Err(e) if e.is_no_records_found() => Ok(Vec::new()),
-            Err(e) => Err(AuthError::DnsLookup { name: name.to_string(), reason: e.to_string() }),
+            Err(e) => Err(AuthError::DnsLookup {
+                name: name.to_string(),
+                reason: e.to_string(),
+            }),
         }
     }
 
     async fn lookup_a(&self, name: &str) -> Result<Vec<Ipv4Addr>, AuthError> {
         let query = format!("{}.", normalize(name));
         match self.resolver.ipv4_lookup(query).await {
-            Ok(lookup) => Ok(lookup.answers().iter().filter_map(|r| match &r.data {
-                hickory_resolver::proto::rr::RData::A(a) => Some(a.0),
-                _ => None,
-            }).collect()),
+            Ok(lookup) => Ok(lookup
+                .answers()
+                .iter()
+                .filter_map(|r| match &r.data {
+                    hickory_resolver::proto::rr::RData::A(a) => Some(a.0),
+                    _ => None,
+                })
+                .collect()),
             Err(e) if e.is_no_records_found() => Ok(Vec::new()),
-            Err(e) => Err(AuthError::DnsLookup { name: name.to_string(), reason: e.to_string() }),
+            Err(e) => Err(AuthError::DnsLookup {
+                name: name.to_string(),
+                reason: e.to_string(),
+            }),
         }
     }
 
     async fn lookup_aaaa(&self, name: &str) -> Result<Vec<Ipv6Addr>, AuthError> {
         let query = format!("{}.", normalize(name));
         match self.resolver.ipv6_lookup(query).await {
-            Ok(lookup) => Ok(lookup.answers().iter().filter_map(|r| match &r.data {
-                hickory_resolver::proto::rr::RData::AAAA(a) => Some(a.0),
-                _ => None,
-            }).collect()),
+            Ok(lookup) => Ok(lookup
+                .answers()
+                .iter()
+                .filter_map(|r| match &r.data {
+                    hickory_resolver::proto::rr::RData::AAAA(a) => Some(a.0),
+                    _ => None,
+                })
+                .collect()),
             Err(e) if e.is_no_records_found() => Ok(Vec::new()),
-            Err(e) => Err(AuthError::DnsLookup { name: name.to_string(), reason: e.to_string() }),
+            Err(e) => Err(AuthError::DnsLookup {
+                name: name.to_string(),
+                reason: e.to_string(),
+            }),
         }
     }
 
@@ -215,7 +232,10 @@ impl DnsResolver for HickoryDnsResolver {
                 })
                 .collect()),
             Err(e) if e.is_no_records_found() => Ok(Vec::new()),
-            Err(e) => Err(AuthError::DnsLookup { name: name.to_string(), reason: e.to_string() }),
+            Err(e) => Err(AuthError::DnsLookup {
+                name: name.to_string(),
+                reason: e.to_string(),
+            }),
         }
     }
 }
