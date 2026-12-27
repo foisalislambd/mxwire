@@ -631,23 +631,22 @@ where
                             _ => return LoopExit::Done,
                         }
                         continue;
-                    } else {
-                        if write_reply(
-                            reader.get_mut(),
-                            &SmtpReply::perm_fail(
-                                550,
-                                EnhancedStatusCode(5, 1, 1),
-                                "Invalid or expired SRS bounce address",
-                            ),
-                            cmd_timeout,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            return LoopExit::Done;
-                        }
-                        continue;
                     }
+                    if write_reply(
+                        reader.get_mut(),
+                        &SmtpReply::perm_fail(
+                            550,
+                            EnhancedStatusCode(5, 1, 1),
+                            "Invalid or expired SRS bounce address",
+                        ),
+                        cmd_timeout,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return LoopExit::Done;
+                    }
+                    continue;
                 }
                 match deps
                     .recipient_validator
