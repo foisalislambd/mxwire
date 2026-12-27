@@ -34,6 +34,20 @@ In the full [mailox](https://github.com/foisalislambd/mailox) stack, mailox gene
   Mailox-side note: provisioning must select the active Ed25519 **and**
   active RSA key for the same domain (not just the first active key), and
   key rotation must not deactivate the other algorithm's key.
+- **Forwarding (ARC/SRS):** mailox should render an `[srs]` section
+  (stable secret, domain whose MX points at mxwire) so alias/Sieve
+  forwards of external senders are SRS-rewritten and bounces reverse
+  correctly. ARC needs no extra provisioning: inbound chains are
+  verified, and forwards are sealed with the DKIM identity unless
+  mailox renders a dedicated `[arc]` identity. All of
+  `[arc]`/`[srs]`/BCC/transport/TLS-policy changes reload on `SIGHUP`.
+- **Routing maps:** mailox renders transport maps as
+  `[[routing.transports]]` (or `[routing.transport_map]` strings),
+  BCC as `[routing] always_bcc` + `[routing.sender_bcc]` /
+  `[routing.recipient_bcc]`, relay terms on `[outbound] relay_*` /
+  `[[outbound.sender_relays]]`, and per-domain TLS policy as
+  `[[outbound.tls_policies]]`. mxwire enforces them per recipient:
+  transport > local LMTP > sender relay > global relay > direct MX.
 - **Health:** the mailox watchdog polls `GET /healthz` on port 8081.
 
 Standalone (no mailox): use static `[routing]` config, your own `[tls]` files, and optionally `[mxshield]`/`[lmtp]` pointing at your own services.
@@ -43,7 +57,7 @@ Standalone (no mailox): use static `[routing]` config, your own `[tls]` files, a
 | Engine | Role |
 | :--- | :--- |
 | [mailox](https://github.com/foisalislambd/mailox) | Control plane: admin panel, webmail, provisioning, ACME TLS, watchdog, backup |
-| [mxwire](https://github.com/foisalislambd/mxwire) | SMTP MTA: reception, submission, queue, DKIM signing, MTA-STS/DANE |
+| [mxwire](https://github.com/foisalislambd/mxwire) | SMTP MTA: reception, submission, queue, DKIM/ARC/SRS, routing maps, MTA-STS/DANE |
 | [mxshield](https://github.com/foisalislambd/mxshield) | Anti-spam, SPF/DKIM/DMARC/ARC, Bayes, MIME/macro inspection |
 | [dovecrate](https://github.com/foisalislambd/dovecrate) | Mail store: IMAP, POP3, LMTP, ManageSieve, JMAP, full-text search |
 | [davbay](https://github.com/foisalislambd/davbay) | CalDAV, CardDAV, WebDAV: calendars, contacts, tasks |

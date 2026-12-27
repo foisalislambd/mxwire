@@ -218,6 +218,26 @@ impl From<RsaDkimKeyPair> for DkimSigningKey {
 }
 
 impl DkimSigningKey {
+    /// Sign canonicalized header input, returning base64 signature.
+    /// Ed25519 signs SHA-256(input) per RFC 8463; RSA is RSASSA-PKCS1-v1_5
+    /// with SHA-256 per RFC 6376. Shared by DKIM and ARC (RFC 8617).
+    pub(crate) fn sign_canonical(&self, input: &[u8]) -> String {
+        match self {
+            Self::Ed25519(kp) => {
+                let digest = Sha256::digest(input);
+                B64.encode(kp.signing_key.sign(&digest).to_bytes())
+            }
+            Self::Rsa(kp) => {
+                let signing_key = RsaSigningKey::<rsa::sha2::Sha256>::new(kp.private_key.clone());
+                let sig = signing_key.sign_with_rng(
+                    &mut rsa::rand_core::UnwrapErr(getrandom::SysRng),
+                    input,
+                );
+                B64.encode(sig.to_bytes())
+            }
+        }
+    }
+
     pub fn algorithm_name(&self) -> &'static str {
         match self {
             Self::Ed25519(_) => "ed25519-sha256",
@@ -379,25 +399,21 @@ impl DkimSigner {
             canonicalize_header_relaxed("dkim-signature", &dkim_value_without_b).as_bytes(),
         );
 
-        let sig_b64 = match key {
-            DkimSigningKey::Ed25519(kp) => {
-                // RFC 8463 §3.3: Ed25519 signs the SHA-256 hash of the canonicalized header input.
-                let header_digest = Sha256::digest(&signing_input);
-                let sig = kp.signing_key.sign(&header_digest);
-                B64.encode(sig.to_bytes())
-            }
-            DkimSigningKey::Rsa(kp) => {
-                // RFC 6376 §3.3.2: RSASSA-PKCS1-v1_5 with SHA-256 over the canonicalized header input.
-                let signing_key = RsaSigningKey::<rsa::sha2::Sha256>::new(kp.private_key.clone());
-                let sig = signing_key.sign_with_rng(
-                    &mut rsa::rand_core::UnwrapErr(getrandom::SysRng),
-                    &signing_input,
-                );
-                B64.encode(sig.to_bytes())
-            }
-        };
+        let sig_b64 = key.sign_canonical(&signing_input);
 
         Ok(format!("DKIM-Signature: {dkim_value_without_b}{sig_b64}"))
+    }
+
+    /// ARC signer reusing this DKIM identity (primary key/selector).
+    /// ARC uses the same DNS key record shape, so forwarding can be
+    /// sealed without provisioning a separate selector.
+    pub fn to_arc_signer(&self, authserv_id: &str) -> crate::auth::ArcSigner {
+        crate::auth::ArcSigner::new(
+            self.domain.clone(),
+            self.selector.clone(),
+            authserv_id.to_string(),
+            self.key.clone(),
+        )
     }
 
     /// Whether this signer should sign mail from `sender` (exact domain or subdomain).
@@ -466,7 +482,7 @@ impl DkimSigner {
 /// Verify the first `DKIM-Signature` header in an RFC 5322 message using
 /// `DnsResolver`. Supports both `ed25519-sha256` and `rsa-sha256`.
 /// For dual-signed mail use [`verify_dkim_all`].
-pub async fn verify_dkim<R: DnsResolver>(resolver: &R, raw_message: &[u8]) -> DkimResult {
+pub async fn verify_dkim<R: DnsResolver + ?Sized>(resolver: &R, raw_message: &[u8]) -> DkimResult {
     verify_dkim_all(resolver, raw_message)
         .await
         .into_iter()
@@ -477,7 +493,7 @@ pub async fn verify_dkim<R: DnsResolver>(resolver: &R, raw_message: &[u8]) -> Dk
 /// Verify every `DKIM-Signature` header in an RFC 5322 message (dual
 /// Ed25519 + RSA signing produces two), one result per header in message
 /// order. Empty when the message carries no signature.
-pub async fn verify_dkim_all<R: DnsResolver>(resolver: &R, raw_message: &[u8]) -> Vec<DkimResult> {
+pub async fn verify_dkim_all<R: DnsResolver + ?Sized>(resolver: &R, raw_message: &[u8]) -> Vec<DkimResult> {
     let (headers_raw, body_raw) = split_headers_and_body(raw_message);
     let parsed_headers = parse_headers(headers_raw);
 
@@ -490,7 +506,7 @@ pub async fn verify_dkim_all<R: DnsResolver>(resolver: &R, raw_message: &[u8]) -
     results
 }
 
-async fn verify_one<R: DnsResolver>(
+async fn verify_one<R: DnsResolver + ?Sized>(
     resolver: &R,
     parsed_headers: &[(String, String)],
     body_raw: &[u8],
@@ -610,7 +626,45 @@ async fn verify_one<R: DnsResolver>(
     }
 }
 
-fn split_headers_and_body(raw: &[u8]) -> (&[u8], &[u8]) {
+/// Verify a base64 signature over canonicalized input against a DNS `p=`
+/// public key. `Ok(true/false)` = cryptographic verdict; `Err` = malformed
+/// key/signature material. Shared by DKIM and ARC verification.
+pub(crate) fn verify_canonical(
+    alg: &str,
+    pk_bytes: &[u8],
+    sig_b64: &str,
+    input: &[u8],
+) -> Result<bool, String> {
+    let sig_bytes = B64
+        .decode(sig_b64.replace(char::is_whitespace, ""))
+        .map_err(|_| "invalid base64 signature".to_string())?;
+    match alg {
+        "ed25519-sha256" => {
+            let pk_arr: [u8; 32] = pk_bytes
+                .try_into()
+                .map_err(|_| "invalid Ed25519 public key length".to_string())?;
+            let verifying_key = VerifyingKey::from_bytes(&pk_arr)
+                .map_err(|_| "malformed Ed25519 public key".to_string())?;
+            let sig_arr: [u8; 64] = sig_bytes
+                .try_into()
+                .map_err(|_| "invalid Ed25519 signature length".to_string())?;
+            let sig = Signature::from_bytes(&sig_arr);
+            let digest = Sha256::digest(input);
+            Ok(verifying_key.verify(&digest, &sig).is_ok())
+        }
+        "rsa-sha256" => {
+            let pub_key = PublicKey::from_public_key_der(pk_bytes)
+                .map_err(|_| "malformed RSA SPKI public key".to_string())?;
+            let verifying_key = RsaVerifyingKey::<rsa::sha2::Sha256>::new(pub_key);
+            let sig = rsa::pkcs1v15::Signature::try_from(sig_bytes.as_slice())
+                .map_err(|_| "invalid RSA signature length".to_string())?;
+            Ok(verifying_key.verify(input, &sig).is_ok())
+        }
+        other => Err(format!("unsupported algorithm '{other}'")),
+    }
+}
+
+pub(crate) fn split_headers_and_body(raw: &[u8]) -> (&[u8], &[u8]) {
     if let Some(pos) = find_subslice(raw, b"\r\n\r\n") {
         (&raw[..pos], &raw[pos + 4..])
     } else if let Some(pos) = find_subslice(raw, b"\n\n") {
@@ -624,7 +678,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn parse_headers(raw: &[u8]) -> Vec<(String, String)> {
+pub(crate) fn parse_headers(raw: &[u8]) -> Vec<(String, String)> {
     let text = String::from_utf8_lossy(raw);
     let mut headers: Vec<(String, String)> = Vec::new();
 
@@ -642,13 +696,13 @@ fn parse_headers(raw: &[u8]) -> Vec<(String, String)> {
     headers
 }
 
-fn canonicalize_header_relaxed(name: &str, value: &str) -> String {
+pub(crate) fn canonicalize_header_relaxed(name: &str, value: &str) -> String {
     let lc_name = name.trim().to_ascii_lowercase();
     let collapsed: String = value.split_whitespace().collect::<Vec<_>>().join(" ");
     format!("{lc_name}:{collapsed}")
 }
 
-fn canonicalize_body_relaxed(body: &[u8]) -> Vec<u8> {
+pub(crate) fn canonicalize_body_relaxed(body: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(body);
     let mut lines: Vec<String> = text
         .lines()
@@ -687,7 +741,7 @@ fn canonicalize_body_relaxed(body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn parse_tag_list(input: &str) -> std::collections::HashMap<String, String> {
+pub(crate) fn parse_tag_list(input: &str) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
     for part in input.split(';') {
         if let Some((k, v)) = part.split_once('=') {
@@ -697,7 +751,7 @@ fn parse_tag_list(input: &str) -> std::collections::HashMap<String, String> {
     map
 }
 
-fn strip_b_tag_value(sig_val: &str) -> String {
+pub(crate) fn strip_b_tag_value(sig_val: &str) -> String {
     let mut parts = Vec::new();
     for part in sig_val.split(';') {
         if let Some((k, _)) = part.split_once('=') {

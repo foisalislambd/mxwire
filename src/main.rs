@@ -1,31 +1,29 @@
 mod config;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use async_trait::async_trait;
 use clap::{Parser, Subcommand};
-use mxwire::auth::{DkimKeyPair, DkimSigner, DkimSigningKey, PgAuthBackend, RsaDkimKeyPair};
+use mxwire::auth::{
+    ArcSigner, DkimKeyPair, DkimSigner, DkimSigningKey, DnsResolver, HickoryDnsResolver,
+    PgAuthBackend, RsaDkimKeyPair,
+};
 use mxwire::client::{
-    AuthCredentials, ClientConfigOptions, ClientError, HickoryMxResolver, LmtpClient, MxResolver,
-    MxTarget, OutboundMessage, QueueDsnBounceHandler, RelayHost, SenderRelayMap, SmtpClient,
-    StaticMxResolver,
+    AuthCredentials, ClientConfigOptions, HickoryMxResolver, LmtpClient, MxResolver, MxTarget,
+    QueueDsnBounceHandler, RelayHost, RoutingDeliveryHandler, SenderRelayMap, SmtpClient,
 };
-use mxwire::proto::{ForwardPath, ReversePath};
-use mxwire::queue::{
-    BounceHandler, DeliveryHandler, DeliveryOutcome, FsQueueStore, QueueScheduler, QueueStore,
-    QueuedMessage,
-};
+use mxwire::queue::{BounceHandler, FsQueueStore, QueueScheduler, QueueStore};
 use mxwire::server::{
-    AuthBackendAdapter, MxShieldHttpFilter, ObservabilityServer, QueueMailSink, RecipientValidator,
-    SlidingWindowRateLimiter, SmtpServer, TrustedNetwork, TrustedProxy, VirtualRouter,
+    AuthBackendAdapter, BccMap, MxShieldHttpFilter, ObservabilityServer, QueueMailSink,
+    RecipientValidator, SlidingWindowRateLimiter, SmtpServer, SrsConfig, SrsRewriter,
+    TransportMap, TrustedNetwork, TrustedProxy, VirtualRouter,
 };
 use mxwire::tls::{
     build_server_config_from_files, HickoryTlsPolicyResolver, MtaStsCache, MtaStsPolicy,
-    PolicyEngine, TlsPolicyResolver,
+    PolicyEngine, TlsPolicyMap, TlsPolicyResolver,
 };
 use tokio::sync::watch;
 use tracing::{error, info, warn};
@@ -117,111 +115,6 @@ enum DkimCommands {
         #[arg(short, long, default_value = "ed25519")]
         alg: String,
     },
-}
-
-struct HybridDeliveryHandler {
-    smtp_client: SmtpClient,
-    mx_resolver: Arc<dyn MxResolver>,
-    lmtp_client: Option<(LmtpClient, String, HashSet<String>)>,
-}
-
-#[async_trait]
-impl DeliveryHandler for HybridDeliveryHandler {
-    async fn deliver(&self, message: &QueuedMessage, body: &[u8]) -> DeliveryOutcome {
-        let mail_from = if message.sender.is_empty() {
-            ReversePath::Null
-        } else {
-            match ReversePath::parse(&format!("<{}>", message.sender)) {
-                Ok(p) => p,
-                Err(e) => return DeliveryOutcome::PermanentFailure(format!("invalid sender: {e}")),
-            }
-        };
-
-        let mut local_rcpts = Vec::new();
-        let mut remote_by_domain: std::collections::HashMap<String, Vec<ForwardPath>> =
-            std::collections::HashMap::new();
-
-        for rcpt in &message.recipients {
-            let fp = match ForwardPath::parse(&format!("<{rcpt}>")) {
-                Ok(p) => p,
-                Err(e) => {
-                    return DeliveryOutcome::PermanentFailure(format!(
-                        "invalid recipient {rcpt}: {e}"
-                    ))
-                }
-            };
-            let dom = rcpt
-                .split_once('@')
-                .map(|(_, d)| d.to_ascii_lowercase())
-                .unwrap_or_default();
-
-            if let Some((_, _, local_domains)) = &self.lmtp_client {
-                if local_domains.contains(&dom) {
-                    local_rcpts.push(fp);
-                    continue;
-                }
-            }
-            remote_by_domain.entry(dom).or_default().push(fp);
-        }
-
-        // 1. Local LMTP delivery (e.g. to dovecrate)
-        if !local_rcpts.is_empty() {
-            if let Some((lmtp, addr, _)) = &self.lmtp_client {
-                let outbound = OutboundMessage {
-                    mail_from: mail_from.clone(),
-                    rcpt_to: local_rcpts,
-                    raw_data: body.to_vec(),
-                };
-                match lmtp.deliver(addr, &outbound).await {
-                    Ok(report) if report.all_succeeded() => {}
-                    Ok(report) => {
-                        let failed: Vec<String> = report
-                            .statuses
-                            .iter()
-                            .filter(|s| !s.accepted)
-                            .map(|s| format!("{}: {} {}", s.recipient, s.code, s.message))
-                            .collect();
-                        let any_4xx = report
-                            .statuses
-                            .iter()
-                            .any(|s| !s.accepted && (400..500).contains(&s.code));
-                        let summary = failed.join("; ");
-                        return if any_4xx {
-                            DeliveryOutcome::TransientFailure(summary)
-                        } else {
-                            DeliveryOutcome::PermanentFailure(summary)
-                        };
-                    }
-                    Err(ClientError::PermanentRemote { code, message }) => {
-                        return DeliveryOutcome::PermanentFailure(format!("{code} {message}"));
-                    }
-                    Err(e) => return DeliveryOutcome::TransientFailure(e.to_string()),
-                }
-            }
-        }
-
-        // 2. Outbound SMTP delivery via MX or relayhost
-        for (domain, rcpts) in remote_by_domain {
-            let outbound = OutboundMessage {
-                mail_from: mail_from.clone(),
-                rcpt_to: rcpts,
-                raw_data: body.to_vec(),
-            };
-            match self
-                .smtp_client
-                .deliver_via_mx(self.mx_resolver.as_ref(), &domain, &outbound)
-                .await
-            {
-                Ok(_) => {}
-                Err(ClientError::PermanentRemote { code, message }) => {
-                    return DeliveryOutcome::PermanentFailure(format!("{code} {message}"));
-                }
-                Err(e) => return DeliveryOutcome::TransientFailure(e.to_string()),
-            }
-        }
-
-        DeliveryOutcome::Delivered
-    }
 }
 
 #[tokio::main]
@@ -331,6 +224,103 @@ fn load_dkim_signer(cfg: &MxwireConfig) -> Result<Option<Arc<DkimSigner>>> {
     Ok(Some(Arc::new(signer)))
 }
 
+/// Authentication service identifier: `[arc] authserv_id` or hostname.
+fn authserv_id(cfg: &MxwireConfig) -> String {
+    cfg.arc
+        .as_ref()
+        .and_then(|a| a.authserv_id.clone())
+        .unwrap_or_else(|| cfg.server.hostname.clone())
+        .to_ascii_lowercase()
+}
+
+/// Load the ARC sealer: dedicated `[arc]` identity when configured,
+/// otherwise reuse the DKIM identity. `None` when sealing is disabled
+/// or no signing key exists.
+fn load_arc_signer(
+    cfg: &MxwireConfig,
+    dkim_signer: Option<&Arc<DkimSigner>>,
+) -> Result<Option<Arc<ArcSigner>>> {
+    if let Some(arc) = &cfg.arc {
+        if !arc.enabled || !arc.seal_forwarding {
+            info!("ARC sealing disabled by [arc] config");
+            return Ok(None);
+        }
+        if let (Some(domain), Some(selector), Some(algorithm)) =
+            (&arc.domain, &arc.selector, &arc.algorithm)
+        {
+            let key = load_dkim_key(algorithm, arc.key.as_ref(), arc.key_path.as_ref(), "ARC")?;
+            info!(domain = %domain, selector = %selector, "ARC signer loaded (dedicated identity)");
+            return Ok(Some(Arc::new(ArcSigner::new(
+                domain.clone(),
+                selector.clone(),
+                authserv_id(cfg),
+                key,
+            ))));
+        }
+    }
+    match dkim_signer {
+        Some(signer) => {
+            info!(
+                domain = %signer.domain,
+                selector = %signer.selector,
+                "ARC sealing enabled with DKIM identity"
+            );
+            Ok(Some(Arc::new(signer.to_arc_signer(&authserv_id(cfg)))))
+        }
+        None => {
+            warn!("no DKIM/ARC signing key configured; forwarded mail will not be ARC-sealed");
+            Ok(None)
+        }
+    }
+}
+
+/// Load the SRS rewriter from `[srs]`, when configured and enabled.
+fn load_srs(cfg: &MxwireConfig) -> Result<Option<Arc<SrsRewriter>>> {
+    let Some(srs) = &cfg.srs else {
+        warn!("no [srs] section: forwarding external senders will not be SRS-rewritten (SPF may fail at the next hop)");
+        return Ok(None);
+    };
+    if !srs.enabled {
+        info!("SRS disabled by [srs] config");
+        return Ok(None);
+    }
+    let secret = match (&srs.secret, &srs.secret_path) {
+        (Some(secret), _) => secret.clone(),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .with_context(|| format!("reading SRS secret {}", path.display()))?
+            .trim()
+            .to_string(),
+        (None, None) => bail!("[srs] requires secret or secret_path"),
+    };
+    let domain = srs
+        .domain
+        .clone()
+        .unwrap_or_else(|| cfg.server.hostname.clone());
+    let mut config = SrsConfig::new(domain.clone(), secret);
+    config.previous_secrets = srs.previous_secrets.clone();
+    config.max_age_days = srs.max_age_days;
+    info!(domain = %domain, "SRS rewriting enabled");
+    Ok(Some(Arc::new(SrsRewriter::new(config)?)))
+}
+
+/// BCC rules from config as (always, sender, recipient) tuples.
+fn bcc_rules(
+    cfg: &MxwireConfig,
+) -> (
+    Vec<String>,
+    HashMap<String, Vec<String>>,
+    HashMap<String, Vec<String>>,
+) {
+    match &cfg.routing {
+        Some(routing) => (
+            routing.always_bcc.clone(),
+            routing.sender_bcc.clone(),
+            routing.recipient_bcc.clone(),
+        ),
+        None => (Vec::new(), HashMap::new(), HashMap::new()),
+    }
+}
+
 async fn run_serve(config_path: PathBuf) -> Result<()> {
     let cfg = MxwireConfig::load(&config_path)?;
     tracing_subscriber::fmt()
@@ -410,6 +400,27 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
         server = server.with_dkim_signer(Arc::clone(signer));
     }
 
+    // ARC + SRS + BCC + inbound authentication verification.
+    let arc_signer = load_arc_signer(&cfg, dkim_signer.as_ref())?;
+    let srs_rewriter = load_srs(&cfg)?;
+    let bcc_map = Arc::new(BccMap::new());
+    {
+        let (always, sender, recipient) = bcc_rules(&cfg);
+        if !always.is_empty() || !sender.is_empty() || !recipient.is_empty() {
+            info!("BCC maps enabled");
+        }
+        bcc_map.replace_all(always, sender, recipient).await;
+    }
+    let dns_resolver: Arc<dyn DnsResolver> = Arc::new(HickoryDnsResolver::from_system());
+    let verify_arc = cfg.arc.as_ref().is_none_or(|a| a.verify_inbound);
+    server = server
+        .with_bcc_map(Arc::clone(&bcc_map))
+        .with_srs_rewriter(srs_rewriter)
+        .with_arc_signer(arc_signer)
+        .with_arc_verification(Arc::clone(&dns_resolver))
+        .with_verify_arc_inbound(verify_arc)
+        .with_authserv_id(authserv_id(&cfg));
+
     if let Some(shield) = &cfg.mxshield {
         let filter = Arc::new(MxShieldHttpFilter::new(
             &shield.base_url,
@@ -450,6 +461,7 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
                     target: MxTarget::new(sr.host.clone(), 0, sr.port),
                     auth,
                     implicit_tls: sr.implicit_tls,
+                    tls_level: sr.tls_level,
                 },
             );
         }
@@ -460,53 +472,57 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
         smtp_client = smtp_client.with_dkim_signer(Arc::clone(signer));
     }
 
-    // Outbound TLS policy: opportunistic levels (may/dane/mta_sts) consult
-    // per-domain DANE/MTA-STS before direct-MX delivery, so `mta_sts` in
-    // config means "enforce where published, Postfix `may` elsewhere"
-    // instead of verifying every MX (an expired remote certificate used to
-    // defer mail to domains with no enforcement policy). A global
-    // relay_host bypasses recipient-domain policy: the smarthost's own TLS
-    // terms govern, as with sender-dependent relays.
-    if cfg.outbound.tls_level.consults_policy() && cfg.outbound.relay_host.is_none() {
-        match HickoryTlsPolicyResolver::from_system(Duration::from_secs(10), MtaStsCache::new()) {
-            Ok(resolver) => {
-                smtp_client = smtp_client.with_tls_policy(
-                    Arc::new(PolicyEngine::new(cfg.outbound.tls_level)),
-                    Arc::new(resolver),
-                );
-                info!(
-                    level = ?cfg.outbound.tls_level,
-                    "outbound TLS: opportunistic with per-domain DANE/MTA-STS enforcement"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    error = %e,
-                    "could not build TLS policy resolver; outbound TLS stays opportunistic without DANE/MTA-STS enforcement"
-                );
-            }
+    // Outbound TLS policy: the DANE/MTA-STS engine is always attached;
+    // it is consulted when the effective level (operator policy map
+    // entry, else global tls_level) is opportunistic (may/dane/mta_sts),
+    // so `mta_sts` means "enforce where published, Postfix `may`
+    // elsewhere" instead of verifying every MX. Explicit levels and
+    // relay hops never consult recipient-domain publication.
+    match HickoryTlsPolicyResolver::from_system(Duration::from_secs(10), MtaStsCache::new()) {
+        Ok(resolver) => {
+            smtp_client = smtp_client.with_tls_policy(
+                Arc::new(PolicyEngine::new(cfg.outbound.tls_level)),
+                Arc::new(resolver),
+            );
         }
-    } else {
-        info!(
-            level = ?cfg.outbound.tls_level,
-            relay_host = cfg.outbound.relay_host.is_some(),
-            "outbound TLS: fixed configured level (no per-domain policy lookup)"
-        );
+        Err(e) => {
+            warn!(
+                error = %e,
+                "could not build TLS policy resolver; outbound TLS without DANE/MTA-STS enforcement"
+            );
+        }
     }
 
-    let mx_resolver: Arc<dyn MxResolver> = if let Some(relay) = &cfg.outbound.relay_host {
-        let (host, port) = parse_host_port(relay, 25);
-        Arc::new(StaticMxResolver::new().with_default_relay(MxTarget::new(host, 0, port)))
-    } else {
-        Arc::new(HickoryMxResolver::from_system(25))
-    };
+    // Operator TLS policy map (smtp_tls_policy_maps), reloadable.
+    let tls_policy_map = Arc::new(TlsPolicyMap::new());
+    tls_policy_map.replace_all(cfg.tls_policy_rules()).await;
+    if !tls_policy_map.is_empty().await {
+        info!("outbound TLS policy map enabled");
+    }
+    smtp_client = smtp_client.with_tls_policy_map(Arc::clone(&tls_policy_map));
 
-    let lmtp_client = cfg.lmtp.as_ref().map(|l| {
-        let domains: HashSet<String> = l
-            .local_domains
-            .iter()
-            .map(|d| d.to_ascii_lowercase())
-            .collect();
+    // Global smarthost with its AUTH/TLS terms.
+    if let Some(relay) = &cfg.outbound.relay_host {
+        let (host, port) = parse_host_port(relay, 25);
+        let auth = match (&cfg.outbound.relay_username, &cfg.outbound.relay_password) {
+            (Some(u), Some(p)) => Some(AuthCredentials {
+                username: u.clone(),
+                password: p.clone(),
+            }),
+            _ => None,
+        };
+        info!(host = %host, port, "global relay_host smarthost enabled");
+        smtp_client = smtp_client.with_default_relay(RelayHost {
+            target: MxTarget::new(host, 0, port),
+            auth,
+            implicit_tls: cfg.outbound.relay_implicit_tls,
+            tls_level: cfg.outbound.relay_tls_level,
+        });
+    }
+
+    let mx_resolver: Arc<dyn MxResolver> = Arc::new(HickoryMxResolver::from_system(25));
+
+    let lmtp = cfg.lmtp.as_ref().map(|l| {
         (
             LmtpClient::new(
                 cfg.outbound.ehlo_domain.clone(),
@@ -514,15 +530,27 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
                 Duration::from_secs(cfg.outbound.command_timeout_secs),
             ),
             l.target_addr.clone(),
-            domains,
         )
     });
 
-    let delivery_handler = Arc::new(HybridDeliveryHandler {
+    // Transport map (transport_maps), reloadable.
+    let transport_map = Arc::new(TransportMap::new());
+    transport_map.replace_all(cfg.transport_rules()?).await;
+    if !transport_map.is_empty().await {
+        info!(rules = transport_map.len().await, "transport map enabled");
+    }
+
+    let delivery_handler = Arc::new(RoutingDeliveryHandler::new(
         smtp_client,
         mx_resolver,
-        lmtp_client,
-    });
+        lmtp,
+        Arc::clone(&transport_map),
+        server.srs_handle(),
+        server.arc_signer_handle(),
+        Some(dns_resolver),
+        authserv_id(&cfg),
+        server.local_domains_handle(),
+    ));
 
     let bounce_handler: Arc<dyn BounceHandler> = Arc::new(QueueDsnBounceHandler::new(
         Arc::clone(&queue_store),
@@ -600,12 +628,16 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
         }
     }));
 
-    // SIGHUP: reload routing table, sender aliases, local domains and the
-    // DKIM signer from the config file without restarting (Postfix `reload`).
+    // SIGHUP: reload routing table, sender aliases, local domains,
+    // DKIM/ARC signers, SRS, BCC, transport and TLS policy maps from
+    // the config file without restarting (Postfix `reload`).
     #[cfg(unix)]
     {
         let reload_server = Arc::clone(&server);
         let reload_router = router_handle.clone();
+        let reload_bcc = Arc::clone(&bcc_map);
+        let reload_transports = Arc::clone(&transport_map);
+        let reload_tls_policies = Arc::clone(&tls_policy_map);
         let reload_path = config_path.clone();
         let mut reload_rx = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
@@ -627,6 +659,11 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
                                             catch_alls: HashMap::new(),
                                             sender_aliases: HashMap::new(),
                                             allow_authenticated_relay: true,
+                                            transports: Vec::new(),
+                                            transport_map: HashMap::new(),
+                                            always_bcc: Vec::new(),
+                                            sender_bcc: HashMap::new(),
+                                            recipient_bcc: HashMap::new(),
                                         }
                                     });
                                     router
@@ -644,12 +681,39 @@ async fn run_serve(config_path: PathBuf) -> Result<()> {
                                 reload_server
                                     .reload_local_domains(build_local_domains(&new_cfg));
                                 match load_dkim_signer(&new_cfg) {
-                                    Ok(signer) => reload_server.reload_dkim_signer(signer),
+                                    Ok(signer) => {
+                                        match load_arc_signer(&new_cfg, signer.as_ref()) {
+                                            Ok(arc) => reload_server.reload_arc_signer(arc),
+                                            Err(e) => {
+                                                error!(error = %e, "SIGHUP reload: ARC signer kept (load failed)");
+                                            }
+                                        }
+                                        reload_server.reload_dkim_signer(signer);
+                                    }
                                     Err(e) => {
                                         error!(error = %e, "SIGHUP reload: DKIM signer kept (load failed)");
                                     }
                                 }
-                                info!("SIGHUP: routing/sender-alias/local-domain/DKIM config reloaded");
+                                match load_srs(&new_cfg) {
+                                    Ok(srs) => reload_server.reload_srs_rewriter(srs),
+                                    Err(e) => {
+                                        error!(error = %e, "SIGHUP reload: SRS kept (load failed)");
+                                    }
+                                }
+                                let (always, sender_bcc, recipient_bcc) = bcc_rules(&new_cfg);
+                                reload_bcc
+                                    .replace_all(always, sender_bcc, recipient_bcc)
+                                    .await;
+                                match new_cfg.transport_rules() {
+                                    Ok(rules) => reload_transports.replace_all(rules).await,
+                                    Err(e) => {
+                                        error!(error = %e, "SIGHUP reload: transport map kept (parse failed)");
+                                    }
+                                }
+                                reload_tls_policies
+                                    .replace_all(new_cfg.tls_policy_rules())
+                                    .await;
+                                info!("SIGHUP: routing/sender-alias/local-domain/DKIM/ARC/SRS/BCC/transport/TLS-policy config reloaded");
                             }
                             Err(e) => {
                                 error!(error = %e, "SIGHUP reload failed; keeping previous config");

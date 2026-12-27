@@ -4,6 +4,7 @@
 
 #[allow(clippy::module_inception)]
 mod client;
+mod delivery;
 mod dsn;
 mod error;
 mod lmtp;
@@ -12,6 +13,9 @@ mod mx;
 pub use client::{
     AuthCredentials, ClientConfigOptions, DeliveryReport, OutboundMessage, SmtpClient,
     SmtpConnectionPool,
+};
+pub use delivery::{
+    RoutingDeliveryHandler, SharedArcSigner, SharedLocalDomains, SharedSrs, TRUSTED_RELAY_USER,
 };
 pub use dsn::{
     extract_enhanced_status, should_notify, DsnAction, DsnReport, QueueDsnBounceHandler,

@@ -6,8 +6,8 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use mxwire::queue::RetryPolicy;
 use mxwire::server::{
-    BareNewlinePolicy, ConnectionLimits, ListenerConfig, ListenerMode, RateLimitConfig,
-    ServerConfig,
+    parse_transport_target, BareNewlinePolicy, ConnectionLimits, ListenerConfig, ListenerMode,
+    RateLimitConfig, ServerConfig, TransportTarget,
 };
 use mxwire::tls::TlsSecurityLevel;
 use serde::Deserialize;
@@ -30,6 +30,10 @@ pub struct MxwireConfig {
     pub mxshield: Option<MxShieldSection>,
     #[serde(default)]
     pub dkim: Option<DkimSection>,
+    #[serde(default)]
+    pub arc: Option<ArcSection>,
+    #[serde(default)]
+    pub srs: Option<SrsSection>,
     #[serde(default)]
     pub rate_limit: Option<RateLimitSection>,
     #[serde(default)]
@@ -115,8 +119,35 @@ pub struct OutboundSection {
     pub command_timeout_secs: u64,
     pub tls_level: TlsSecurityLevel,
     pub relay_host: Option<String>,
+    /// AUTH for the global `relay_host` smarthost.
+    #[serde(default)]
+    pub relay_username: Option<String>,
+    #[serde(default)]
+    pub relay_password: Option<String>,
+    /// Implicit TLS (SMTPS) to the global `relay_host`.
+    #[serde(default)]
+    pub relay_implicit_tls: bool,
+    /// Explicit TLS level for the global relay hop.
+    #[serde(default)]
+    pub relay_tls_level: Option<TlsSecurityLevel>,
     #[serde(default)]
     pub sender_relays: Vec<SenderRelaySection>,
+    /// Per-recipient-domain TLS policies (`smtp_tls_policy_maps`):
+    /// `[[outbound.tls_policies]] domain = "example.com", level = "verify"`.
+    /// Pattern may be a domain, `.parent.domain`, or `*`.
+    #[serde(default)]
+    pub tls_policies: Vec<TlsPolicySection>,
+    /// Map form of `tls_policies`: `[outbound.tls_policy_map] "example.com" = "verify"`.
+    #[serde(default)]
+    pub tls_policy_map: HashMap<String, TlsSecurityLevel>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TlsPolicySection {
+    /// Recipient domain, `.parent.domain` subdomain pattern, or `*`.
+    #[serde(alias = "pattern")]
+    pub domain: String,
+    pub level: TlsSecurityLevel,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +162,9 @@ pub struct SenderRelaySection {
     pub password: Option<String>,
     #[serde(default)]
     pub implicit_tls: bool,
+    /// Explicit TLS level for this relay hop.
+    #[serde(default)]
+    pub tls_level: Option<TlsSecurityLevel>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -164,6 +198,107 @@ pub struct RoutingSection {
     pub sender_aliases: HashMap<String, Vec<String>>,
     #[serde(default = "default_true")]
     pub allow_authenticated_relay: bool,
+    /// Transport map (`transport_maps`), structured form. Pattern is an
+    /// exact address, domain, `.parent.domain`, or `*`; see
+    /// `TransportSection`.
+    #[serde(default)]
+    pub transports: Vec<TransportSection>,
+    /// Transport map, Postfix string form:
+    /// `[routing.transport_map] "example.com" = "smtp:[relay.example.net]:587"`.
+    #[serde(default)]
+    pub transport_map: HashMap<String, String>,
+    /// `always_bcc`: invisible envelope copy of every message.
+    #[serde(default)]
+    pub always_bcc: Vec<String>,
+    /// `sender_bcc_maps`: exact sender or `@domain` -> BCC recipients.
+    #[serde(default)]
+    pub sender_bcc: HashMap<String, Vec<String>>,
+    /// `recipient_bcc_maps`: exact recipient or `@domain` -> BCC recipients.
+    #[serde(default)]
+    pub recipient_bcc: HashMap<String, Vec<String>>,
+}
+
+/// One `[[routing.transports]]` entry. Either `transport` (Postfix
+/// string: `smtp:host:port`, `lmtp:host:port`, `discard`,
+/// `error:550 msg`, `hold:reason`) or structured `host`/`port` with
+/// optional AUTH/TLS terms for an SMTP relay hop.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TransportSection {
+    pub pattern: String,
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub implicit_tls: bool,
+    #[serde(default)]
+    pub tls_level: Option<TlsSecurityLevel>,
+}
+
+/// ARC (RFC 8617) sealing/verification. When the section is absent,
+/// inbound ARC is still verified and forwarded mail is sealed with the
+/// `[dkim]` identity when one is configured. Set `enabled = false` to
+/// disable sealing; give a dedicated identity to seal with a different
+/// selector than DKIM.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ArcSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Verify inbound ARC chains and record Authentication-Results.
+    #[serde(default = "default_true")]
+    pub verify_inbound: bool,
+    /// Seal forwarded mail (alias/Sieve redirect to external domains).
+    #[serde(default = "default_true")]
+    pub seal_forwarding: bool,
+    /// Signing domain; defaults to the DKIM domain.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Selector; defaults to the DKIM selector.
+    #[serde(default)]
+    pub selector: Option<String>,
+    /// `ed25519` or `rsa`; defaults to the DKIM algorithm.
+    #[serde(default)]
+    pub algorithm: Option<String>,
+    #[serde(default)]
+    pub key_path: Option<PathBuf>,
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Authentication service identifier; defaults to server hostname.
+    #[serde(default)]
+    pub authserv_id: Option<String>,
+}
+
+/// SRS (Sender Rewriting Scheme) for SPF-safe forwarding. Required for
+/// alias/Sieve forwarding of external senders; bounces to the rewritten
+/// address are reversed back to the original sender at RCPT time.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SrsSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Domain rewritten senders are placed under; defaults to the
+    /// server hostname. Its MX must point at this server.
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// HMAC secret (config file must be `0600`), or `secret_path`.
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default)]
+    pub secret_path: Option<PathBuf>,
+    /// Previous secrets still accepted for bounce reversal (rotation).
+    #[serde(default)]
+    pub previous_secrets: Vec<String>,
+    #[serde(default = "default_srs_max_age")]
+    pub max_age_days: u16,
+}
+
+fn default_srs_max_age() -> u16 {
+    21
 }
 
 fn default_true() -> bool {
@@ -326,7 +461,108 @@ impl MxwireConfig {
                 }
             }
         }
+        // Routing maps: transports must parse, BCC targets must be
+        // addresses, TLS policy patterns must be non-empty.
+        let _ = self.transport_rules()?;
+        if let Some(routing) = &self.routing {
+            let bcc_targets = routing
+                .always_bcc
+                .iter()
+                .chain(routing.sender_bcc.values().flatten())
+                .chain(routing.recipient_bcc.values().flatten());
+            for target in bcc_targets {
+                if !target.contains('@') {
+                    bail!("BCC target '{target}' is not an email address");
+                }
+            }
+        }
+        for policy in &self.outbound.tls_policies {
+            if policy.domain.trim().is_empty() {
+                bail!("[[outbound.tls_policies]] domain must not be empty");
+            }
+        }
+        if let Some(srs) = &self.srs {
+            if srs.enabled && srs.secret.is_none() && srs.secret_path.is_none() {
+                bail!("[srs] requires secret or secret_path");
+            }
+        }
+        if let Some(arc) = &self.arc {
+            let identity_parts = [
+                arc.domain.is_some(),
+                arc.selector.is_some(),
+                arc.algorithm.is_some(),
+                arc.key_path.is_some() || arc.key.is_some(),
+            ];
+            if identity_parts.iter().any(|p| *p) && !identity_parts.iter().all(|p| *p) {
+                bail!(
+                    "[arc] dedicated identity requires domain, selector, algorithm and key_path (or key) together; omit all to reuse the [dkim] identity"
+                );
+            }
+            if let Some(algorithm) = &arc.algorithm {
+                match algorithm.to_ascii_lowercase().as_str() {
+                    "ed25519" | "rsa" => {}
+                    other => {
+                        bail!("unsupported ARC algorithm '{other}' (expected ed25519 or rsa)")
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// All transport-map rules (structured + string forms merged;
+    /// structured entries win on duplicate patterns).
+    pub fn transport_rules(&self) -> Result<Vec<(String, TransportTarget)>> {
+        let mut rules: Vec<(String, TransportTarget)> = Vec::new();
+        if let Some(routing) = &self.routing {
+            for (pattern, value) in &routing.transport_map {
+                let target = parse_transport_target(value)
+                    .map_err(|e| anyhow::anyhow!("routing.transport_map[{pattern}]: {e}"))?;
+                rules.push((pattern.clone(), target));
+            }
+            for entry in &routing.transports {
+                if entry.pattern.trim().is_empty() {
+                    bail!("[[routing.transports]] pattern must not be empty");
+                }
+                let target = if let Some(value) = &entry.transport {
+                    parse_transport_target(value).map_err(|e| {
+                        anyhow::anyhow!("routing.transports[{}]: {e}", entry.pattern)
+                    })?
+                } else if let Some(host) = &entry.host {
+                    TransportTarget::SmtpRelay {
+                        host: host.clone(),
+                        port: entry.port.unwrap_or(25),
+                        username: entry.username.clone(),
+                        password: entry.password.clone(),
+                        implicit_tls: entry.implicit_tls,
+                        tls_level: entry.tls_level,
+                    }
+                } else {
+                    bail!(
+                        "[[routing.transports]] pattern '{}' needs transport or host",
+                        entry.pattern
+                    );
+                };
+                rules.retain(|(p, _)| !p.eq_ignore_ascii_case(&entry.pattern));
+                rules.push((entry.pattern.clone(), target));
+            }
+        }
+        Ok(rules)
+    }
+
+    /// All TLS policy-map rules (list + map forms merged).
+    pub fn tls_policy_rules(&self) -> Vec<(String, TlsSecurityLevel)> {
+        let mut rules: Vec<(String, TlsSecurityLevel)> = self
+            .outbound
+            .tls_policy_map
+            .iter()
+            .map(|(p, l)| (p.clone(), *l))
+            .collect();
+        for policy in &self.outbound.tls_policies {
+            rules.retain(|(p, _)| !p.eq_ignore_ascii_case(&policy.domain));
+            rules.push((policy.domain.clone(), policy.level));
+        }
+        rules
     }
 
     pub fn to_server_config(&self) -> ServerConfig {
@@ -470,6 +706,77 @@ second_selector = "mailox-rsa"
         )
         .unwrap_err();
         assert!(err.to_string().contains("dual signing"), "{err}");
+    }
+
+    #[test]
+    fn arc_srs_routing_maps_config_parses() {
+        let cfg = parse(
+            r#"
+[arc]
+authserv_id = "mail.example.com"
+
+[srs]
+domain = "mail.example.com"
+secret = "test-secret"
+previous_secrets = ["old-secret"]
+
+[routing]
+virtual_domains = ["example.com"]
+always_bcc = ["archive@example.com"]
+
+[[routing.transports]]
+pattern = "partner.example.com"
+transport = "smtp:[relay.partner.example]:587"
+
+[[routing.transports]]
+pattern = "bulk.example.com"
+host = "smtp.sendgrid.net"
+port = 465
+username = "apikey"
+password = "secret"
+implicit_tls = true
+tls_level = "verify"
+
+[routing.transport_map]
+"devnull@example.com" = "discard"
+
+[routing.sender_bcc]
+"@example.com" = ["sent@example.com"]
+
+[[outbound.tls_policies]]
+domain = "bank.example.com"
+level = "verify"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.transport_rules().unwrap().len(), 3);
+        assert_eq!(cfg.tls_policy_rules().len(), 1);
+        assert_eq!(cfg.srs.unwrap().previous_secrets, vec!["old-secret"]);
+        assert!(cfg.arc.is_some());
+    }
+
+    #[test]
+    fn srs_without_secret_rejected() {
+        let err = parse(
+            r#"
+[srs]
+domain = "mail.example.com"
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("[srs] requires"), "{err}");
+    }
+
+    #[test]
+    fn bad_transport_rejected() {
+        let err = parse(
+            r#"
+[routing.transport_map]
+"example.com" = "uucp:host"
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unsupported transport"), "{err}");
     }
 
     #[test]

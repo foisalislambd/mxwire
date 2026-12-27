@@ -23,12 +23,22 @@ Configuration file: mxwire.toml (path passed with `--config`; start from `mxwire
 | `[outbound] ehlo_domain` | `mail.example.com` | Outbound EHLO identity |
 | `[outbound] connect_timeout_secs` / `command_timeout_secs` | `30` / `60` | Outbound timeouts |
 | `[outbound] tls_level` | `may` | Outbound TLS level, see below |
-| `[outbound] relay_host` | unset | Optional global smarthost `host:port` |
-| `[[outbound.sender_relays]] sender/host/port/username/password/implicit_tls` | unset | Per-sender relayhosts (Mailcow-style) |
+| `[outbound] relay_host` | unset | Optional global smarthost `host:port` (sender relays win over it) |
+| `[outbound] relay_username` / `relay_password` / `relay_implicit_tls` / `relay_tls_level` | unset | AUTH/TLS terms for the global smarthost |
+| `[[outbound.tls_policies]] domain/level` | unset | Per-recipient-domain TLS policy map (`smtp_tls_policy_maps`); pattern is a domain, `.parent.domain`, or `*`; wins over global `tls_level` |
+| `[outbound.tls_policy_map]` | unset | Map form of `tls_policies`: `"example.com" = "verify"` |
+| `[[outbound.sender_relays]] sender/host/port/username/password/implicit_tls/tls_level` | unset | Per-sender relayhosts (Mailcow-style) |
 | `[lmtp] target_addr` / `local_domains` | unset (e.g. `127.0.0.1:24`) | Local delivery target (dovecrate) |
 | `[auth] database_url` | unset | PostgreSQL with mailboxes + app_passwords for submission AUTH |
 | `[routing] virtual_domains/mailboxes/allow_authenticated_relay` | unset | Static routing when not using the database |
 | `[routing.aliases]` / `[routing.catch_alls]` / `[routing.sender_aliases]` | unset | Alias, catch-all and extra MAIL FROM maps |
+| `[[routing.transports]] pattern/transport` or `pattern/host/port/username/password/implicit_tls/tls_level` | unset | Transport map (`transport_maps`): `smtp:host:port`, `smtps:…`, `lmtp:host:port`, `discard`, `error:550 msg`, `hold:reason`; pattern is address/domain/`.parent.domain`/`*` |
+| `[routing.transport_map]` | unset | String-map form of transports: `"example.com" = "smtp:[relay.example.net]:587"` |
+| `[routing] always_bcc` | unset | Invisible envelope copy of every accepted message |
+| `[routing.sender_bcc]` / `[routing.recipient_bcc]` | unset | BCC maps keyed by exact address or `@domain`; added once at acceptance, envelope-only |
+| `[arc] enabled/verify_inbound/seal_forwarding/authserv_id` | on/on/on/hostname | ARC verification + forward sealing switches |
+| `[arc] domain/selector/algorithm/key_path` | DKIM identity | Dedicated ARC signing identity (all four together, or omit to reuse `[dkim]`) |
+| `[srs] domain/secret/secret_path/previous_secrets/max_age_days` | unset (hostname/—/—/`[]`/`21`) | SRS forwarding rewrite; secret required when the section is present |
 | `[mxshield] base_url/timeout_secs/fail_open` | unset (e.g. `http://127.0.0.1:11333`, `10`, `true`) | Spam-scan hook; verdict drives accept/header/quarantine/tempfail/reject |
 | `[dkim] domain/selector/algorithm/key_path` | unset | Signing identity; `algorithm` is `ed25519` or `rsa`; Ed25519 key file is a base64 seed or PKCS#8 PEM, RSA is PKCS#8/PKCS#1 PEM |
 | `[dkim] second_selector/second_algorithm/second_key_path` | unset | Optional second key for dual signing (e.g. Ed25519 `mailox` + RSA `mailox-rsa`); all-or-nothing, selector must differ from `selector` |
@@ -64,6 +74,33 @@ message submission has begun. Mandatory-TLS failures defer through the
 normal queue retry policy (`max_attempts`/`max_age_secs`), so deferral is
 always bounded and ends in a bounce, never an infinite loop.
 
-Routing, sender-alias and DKIM changes reload on `SIGHUP`. There are no required environment variables; secrets (database URL, relay passwords) live in the config file — keep it `0600`.
+Routing, sender-alias, DKIM/ARC, SRS, BCC, transport-map and TLS-policy
+changes reload on `SIGHUP`.
+
+## Forwarding: ARC + SRS
+
+Inbound mail carrying ARC sets is verified (RFC 8617) and the result is
+recorded with SPF/DKIM outcomes in `Authentication-Results:
+<authserv-id>; arc=…; spf=…; dkim=…`. Mail that will be forwarded to an
+external domain (alias expansion, Sieve redirect via trusted relay) is
+ARC-sealed at delivery with those recorded results as the
+`ARC-Authentication-Results`, and its envelope sender is SRS-rewritten
+when `[srs]` is configured and the sender is non-local. Originating
+authenticated submission is DKIM-signed, never ARC-sealed or
+SRS-rewritten. Bounces addressed to `SRS0=`/`SRS1=` at the SRS domain
+are hash-verified and reversed to the original sender; invalid or
+expired SRS addresses are rejected `550` at RCPT.
+
+Forged trust headers are stripped at acceptance (inbound and
+submission): `X-MxShield-*`, `X-Mxwire-Quarantine`, and
+`Authentication-Results` claiming our authserv-id. Trusted internal
+relay peers are exempt so Sieve redirects keep the recorded results
+the ARC sealer needs.
+
+Delivery precedence per recipient: transport map > local-domain LMTP >
+sender-dependent relay > global `relay_host` > direct MX. A `hold:`
+transport parks the queue entry as Held (no retry/bounce) until
+released; `error:` bounces with the configured code after other
+recipients are delivered; `discard` drops that recipient silently. There are no required environment variables; secrets (database URL, relay passwords) live in the config file — keep it `0600`.
 
 See also: [installation](installation.md) · [troubleshooting](troubleshooting.md)

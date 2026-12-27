@@ -13,13 +13,14 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
-use crate::auth::DkimSigner;
+use crate::auth::{ArcSigner, DkimSigner, DnsResolver};
+use crate::client::{SharedArcSigner, SharedSrs};
 use crate::server::session::{handle_connection, SessionDeps};
 use crate::server::{
-    AcceptAllRecipientValidator, Authenticator, BareNewlinePolicy, ConnectionGuard,
+    AcceptAllRecipientValidator, Authenticator, BareNewlinePolicy, BccMap, ConnectionGuard,
     ConnectionGuardConfig, Greylister, ListenerConfig, ListenerMode, MailSink, NoopSpamFilter,
     RecipientValidator, RejectAllAuthenticator, ServerConfig, ServerError, ServerMetrics,
-    SlidingWindowRateLimiter, SpamFilterHook, TrustedNetwork, TrustedProxy,
+    SlidingWindowRateLimiter, SpamFilterHook, SrsRewriter, TrustedNetwork, TrustedProxy,
 };
 
 /// Async Tokio SMTP server with connection limiting, virtual routing, rate limiting,
@@ -43,6 +44,12 @@ pub struct SmtpServer {
     dkim_signer: Arc<RwLock<Option<Arc<DkimSigner>>>>,
     trusted_proxies: Vec<TrustedProxy>,
     trusted_relay_networks: Vec<TrustedNetwork>,
+    bcc_map: Arc<BccMap>,
+    srs: SharedSrs,
+    arc_signer: SharedArcSigner,
+    arc_resolver: Option<Arc<dyn DnsResolver>>,
+    authserv_id: Option<String>,
+    verify_arc_inbound: bool,
     sink: Arc<dyn MailSink>,
 }
 
@@ -80,6 +87,12 @@ impl SmtpServer {
             dkim_signer: Arc::new(RwLock::new(None)),
             trusted_proxies: Vec::new(),
             trusted_relay_networks: Vec::new(),
+            bcc_map: Arc::new(BccMap::new()),
+            srs: Arc::new(RwLock::new(None)),
+            arc_signer: Arc::new(RwLock::new(None)),
+            arc_resolver: None,
+            authserv_id: None,
+            verify_arc_inbound: true,
             sink,
         }
     }
@@ -246,6 +259,85 @@ impl SmtpServer {
         self
     }
 
+    /// Attach BCC maps (`always_bcc`/`sender_bcc_maps`/`recipient_bcc_maps`).
+    /// The map is shared and reloadable via `BccMap::replace_all`.
+    pub fn with_bcc_map(mut self, map: Arc<BccMap>) -> Self {
+        self.bcc_map = map;
+        self
+    }
+
+    /// Shared BCC map handle (config reload).
+    pub fn bcc_map(&self) -> Arc<BccMap> {
+        Arc::clone(&self.bcc_map)
+    }
+
+    /// Enable SRS: bounce recipients at the SRS domain are reversed to
+    /// the original sender at RCPT time. The same shared handle is
+    /// given to the delivery handler for outbound rewriting.
+    pub fn with_srs_rewriter(self, rewriter: Option<Arc<SrsRewriter>>) -> Self {
+        self.reload_srs_rewriter(rewriter);
+        self
+    }
+
+    /// Replace/remove the SRS rewriter on a running server.
+    pub fn reload_srs_rewriter(&self, rewriter: Option<Arc<SrsRewriter>>) {
+        if let Ok(mut guard) = self.srs.write() {
+            *guard = rewriter;
+        }
+    }
+
+    /// Shared SRS handle for the delivery handler / config reload.
+    pub fn srs_handle(&self) -> SharedSrs {
+        Arc::clone(&self.srs)
+    }
+
+    /// Attach the ARC signer used when forwarding (shared with the
+    /// delivery handler, which performs the actual sealing).
+    pub fn with_arc_signer(self, signer: Option<Arc<ArcSigner>>) -> Self {
+        self.reload_arc_signer(signer);
+        self
+    }
+
+    /// Replace/remove the ARC signer on a running server.
+    pub fn reload_arc_signer(&self, signer: Option<Arc<ArcSigner>>) {
+        if let Ok(mut guard) = self.arc_signer.write() {
+            *guard = signer;
+        }
+    }
+
+    /// Shared ARC signer handle for the delivery handler / reload.
+    pub fn arc_signer_handle(&self) -> SharedArcSigner {
+        Arc::clone(&self.arc_signer)
+    }
+
+    /// Shared local-domain set handle for the delivery handler.
+    pub fn local_domains_handle(&self) -> Arc<RwLock<HashSet<String>>> {
+        Arc::clone(&self.local_domains)
+    }
+
+    /// Enable inbound ARC verification (and DKIM/SPF evaluation for
+    /// the recorded `Authentication-Results`) with this DNS resolver.
+    /// Without a resolver, inbound ARC is not verified.
+    pub fn with_arc_verification(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
+        self.arc_resolver = Some(resolver);
+        self
+    }
+
+    /// Authentication service identifier for our
+    /// `Authentication-Results` header and forged-header stripping.
+    /// Defaults to the server hostname.
+    pub fn with_authserv_id(mut self, authserv_id: impl Into<String>) -> Self {
+        self.authserv_id = Some(authserv_id.into().to_ascii_lowercase());
+        self
+    }
+
+    /// Turn inbound ARC verification on/off (default on when a
+    /// resolver is attached).
+    pub fn with_verify_arc_inbound(mut self, verify: bool) -> Self {
+        self.verify_arc_inbound = verify;
+        self
+    }
+
     /// Bind a listener socket and return both the `TcpListener` and its resolved `SocketAddr`.
     pub async fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), ServerError> {
         let listener = TcpListener::bind(addr).await?;
@@ -294,6 +386,14 @@ impl SmtpServer {
             proxy_protocol: listener_cfg.proxy_protocol,
             trusted_proxies: self.trusted_proxies.clone(),
             trusted_relay_networks: self.trusted_relay_networks.clone(),
+            bcc_map: Arc::clone(&self.bcc_map),
+            srs: Arc::clone(&self.srs),
+            arc_resolver: self.arc_resolver.clone(),
+            authserv_id: self
+                .authserv_id
+                .clone()
+                .unwrap_or_else(|| self.config.hostname.to_ascii_lowercase()),
+            verify_arc_inbound: self.verify_arc_inbound,
             sink: Arc::clone(&self.sink),
         });
 

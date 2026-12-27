@@ -3,7 +3,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use crate::auth::{generate_cram_md5_challenge, parse_xoauth2_payload};
+use crate::auth::{
+    evaluate_spf, generate_cram_md5_challenge, has_arc_headers, parse_xoauth2_payload,
+    verify_arc, verify_dkim_all, ArcResult, DkimResult, DnsResolver,
+};
+use crate::client::SharedSrs;
 use crate::proto::{
     dot_unstuff_line, has_bare_newline, is_data_terminator, normalize_line_endings,
     normalize_message_headers, AuthMechanism, EnhancedStatusCode, ForwardPath, MailTransaction,
@@ -22,10 +26,10 @@ use uuid::Uuid;
 
 use crate::auth::DkimSigner;
 use crate::server::{
-    Authenticator, BareNewlinePolicy, ConnectionGuard, ConnectionRejectReason, EnvelopeContext,
-    GreylistVerdict, Greylister, ListenerMode, MailSink, RecipientValidator, RecipientVerdict,
-    ServerConfig, ServerMetrics, SlidingWindowRateLimiter, SpamFilterHook, SpamVerdict,
-    TrustedNetwork, TrustedProxy,
+    strip_forged_headers, Authenticator, BareNewlinePolicy, BccMap, ConnectionGuard,
+    ConnectionRejectReason, EnvelopeContext, GreylistVerdict, Greylister, ListenerMode,
+    MailSink, RecipientValidator, RecipientVerdict, ServerConfig, ServerMetrics,
+    SlidingWindowRateLimiter, SpamFilterHook, SpamVerdict, TrustedNetwork, TrustedProxy,
 };
 
 const SMUGGLING_REJECT_MSG: &str = "Bare LF/CR not allowed (SMTP smuggling protection)";
@@ -53,6 +57,11 @@ pub struct SessionDeps {
     pub proxy_protocol: bool,
     pub trusted_proxies: Vec<TrustedProxy>,
     pub trusted_relay_networks: Vec<TrustedNetwork>,
+    pub bcc_map: Arc<BccMap>,
+    pub srs: SharedSrs,
+    pub arc_resolver: Option<Arc<dyn DnsResolver>>,
+    pub authserv_id: String,
+    pub verify_arc_inbound: bool,
     pub sink: Arc<dyn MailSink>,
 }
 
@@ -592,6 +601,57 @@ where
                         .unwrap_or_default(),
                     forward_paths: resolved_recipients.clone(),
                 };
+                // SRS bounce reversal: mail to SRS0=/SRS1= at our SRS
+                // domain is a bounce for a forwarded message; accept it
+                // and resolve to the original sender. A bad/expired SRS
+                // address is rejected outright (never relayed blind).
+                let srs_verdict = {
+                    let rewriter = deps.srs.read().ok().and_then(|g| g.clone());
+                    match rewriter {
+                        Some(rewriter) if rewriter.is_srs_address(&rcpt_str) => {
+                            Some(rewriter.reverse(&rcpt_str))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(srs_result) = srs_verdict {
+                    match srs_result {
+                        Ok(Some(original)) => {
+                            resolved_recipients.push(original);
+                            // Fall through to the state machine with the
+                            // recipient accepted.
+                            match sm.handle_command(cmd) {
+                                TransitionAction::Reply(reply) => {
+                                    if write_reply(reader.get_mut(), &reply, cmd_timeout)
+                                        .await
+                                        .is_err()
+                                    {
+                                        return LoopExit::Done;
+                                    }
+                                }
+                                _ => return LoopExit::Done,
+                            }
+                            continue;
+                        }
+                        _ => {
+                            if write_reply(
+                                reader.get_mut(),
+                                &SmtpReply::perm_fail(
+                                    550,
+                                    EnhancedStatusCode(5, 1, 1),
+                                    "Invalid or expired SRS bounce address",
+                                ),
+                                cmd_timeout,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return LoopExit::Done;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 match deps
                     .recipient_validator
                     .validate_recipient(&ctx, &rcpt_str)
@@ -1361,7 +1421,7 @@ where
         }
     }
 
-    let forward_paths = if resolved_recipients.is_empty() {
+    let mut forward_paths = if resolved_recipients.is_empty() {
         tx.forward_paths
             .iter()
             .map(|p| match p {
@@ -1376,19 +1436,81 @@ where
         out
     };
 
+    let reverse_path = tx
+        .reverse_path
+        .as_mailbox()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let auth_user = sm
+        .authenticated_user()
+        .map(ToString::to_string)
+        .or_else(|| trusted_relay.then(|| TRUSTED_RELAY_USER.to_string()));
+
+    // BCC maps: invisible envelope copies (always/sender/recipient).
+    // Targets are resolved through the recipient validator when
+    // possible (local alias expansion); an external target the
+    // validator would reject as relay is still added — BCC is
+    // operator policy, not sender-requested relay. Unknown local
+    // targets are skipped with a warning, never rejecting the mail.
+    if !deps.bcc_map.is_empty().await {
+        let bcc_targets = deps.bcc_map.expand(&reverse_path, &forward_paths).await;
+        for target in bcc_targets {
+            let ctx_probe = EnvelopeContext {
+                client_ip: peer_ip,
+                helo_domain: sm.client_domain().map(ToString::to_string),
+                tls_active: sm.tls_active(),
+                auth_user: auth_user.clone(),
+                reverse_path: reverse_path.clone(),
+                forward_paths: forward_paths.clone(),
+            };
+            match deps
+                .recipient_validator
+                .validate_recipient(&ctx_probe, &target)
+                .await
+            {
+                Ok(RecipientVerdict::Accept(resolved)) => {
+                    for addr in resolved {
+                        if !forward_paths.contains(&addr) {
+                            forward_paths.push(addr);
+                        }
+                    }
+                }
+                Ok(_) => {
+                    let domain = target
+                        .rsplit_once('@')
+                        .map(|(_, d)| d.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let is_local = deps
+                        .local_domains
+                        .read()
+                        .is_ok_and(|set| set.contains(&domain));
+                    if is_local {
+                        warn!(bcc = %target, "BCC target is not a known local recipient; skipping");
+                    } else if !forward_paths.contains(&target) {
+                        forward_paths.push(target);
+                    }
+                }
+                Err(e) => {
+                    warn!(bcc = %target, error = %e, "BCC target validation failed; skipping");
+                }
+            }
+        }
+    }
+
+    // Strip forged trust headers before scanning/signing: inbound or
+    // submitted X-MxShield-* and Authentication-Results claiming our
+    // authserv-id. Trusted internal relay mail keeps its headers (the
+    // ARC sealer needs our recorded results on Sieve redirects).
+    if !trusted_relay {
+        body = strip_forged_headers(&body, &deps.authserv_id);
+    }
+
     let ctx = EnvelopeContext {
         client_ip: peer_ip,
         helo_domain: sm.client_domain().map(ToString::to_string),
         tls_active: sm.tls_active(),
-        auth_user: sm
-            .authenticated_user()
-            .map(ToString::to_string)
-            .or_else(|| trusted_relay.then(|| TRUSTED_RELAY_USER.to_string())),
-        reverse_path: tx
-            .reverse_path
-            .as_mailbox()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
+        auth_user,
+        reverse_path,
         forward_paths,
     };
 
@@ -1445,6 +1567,47 @@ where
         }
     }
 
+    // Inbound authentication evaluation: verify the ARC chain (when
+    // present) and, for mail that will be forwarded onward, DKIM/SPF,
+    // recording the outcome in our Authentication-Results header. The
+    // ARC sealer copies these results into the AAR when forwarding.
+    // Purely local mail without ARC skips the DNS work (mxshield's
+    // verdict headers already cover it).
+    let auth_results = if ctx.auth_user.is_none() && !trusted_relay && deps.verify_arc_inbound {
+        match &deps.arc_resolver {
+            Some(resolver) => {
+                let has_arc = has_arc_headers(&body);
+                let forwards_external = ctx.forward_paths.iter().any(|rcpt| {
+                    let domain = rcpt
+                        .rsplit_once('@')
+                        .map(|(_, d)| d.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    !deps
+                        .local_domains
+                        .read()
+                        .is_ok_and(|set| set.contains(&domain))
+                });
+                if has_arc || forwards_external {
+                    Some(
+                        evaluate_inbound_auth(
+                            resolver.as_ref(),
+                            peer_ip,
+                            &ctx,
+                            &body,
+                            has_arc,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
     // Normalize missing RFC 5322 Message-ID and Date headers (Postfix cleanup parity)
     let body = normalize_message_headers(
         &body,
@@ -1453,10 +1616,16 @@ where
         &Utc::now().to_rfc2822(),
     );
 
-    // Prepend RFC 5321 / RFC 8601 Received trace header
+    // Prepend RFC 5321 / RFC 8601 Received trace header, then our
+    // Authentication-Results (when evaluated) below it.
     let received_header = build_received_header(&deps.server_config.hostname, &ctx);
-    let mut final_body = Vec::with_capacity(received_header.len() + body.len());
+    let mut final_body = Vec::with_capacity(received_header.len() + body.len() + 256);
     final_body.extend_from_slice(received_header.as_bytes());
+    if let Some(results) = &auth_results {
+        final_body.extend_from_slice(
+            format!("Authentication-Results: {}; {results}\r\n", deps.authserv_id).as_bytes(),
+        );
+    }
     final_body.extend_from_slice(&body);
 
     // DKIM-sign authenticated submission at acceptance: covers local LMTP
@@ -1499,6 +1668,70 @@ where
             .await
         }
     }
+}
+
+/// Evaluate inbound ARC/DKIM/SPF and format the result list for
+/// `Authentication-Results: <authserv-id>; <results>`.
+async fn evaluate_inbound_auth(
+    resolver: &dyn DnsResolver,
+    peer_ip: IpAddr,
+    ctx: &EnvelopeContext,
+    body: &[u8],
+    has_arc: bool,
+) -> String {
+    let arc = if has_arc {
+        verify_arc(resolver, body).await
+    } else {
+        ArcResult::None
+    };
+    let mut parts = vec![match &arc {
+        ArcResult::Pass { instances, domain } => {
+            format!("arc=pass (i={instances} d={domain})")
+        }
+        other => format!("arc={}", other.as_str()),
+    }];
+
+    // SPF against the envelope sender domain (HELO for null sender).
+    let spf_domain = if ctx.reverse_path.is_empty() {
+        ctx.helo_domain.clone().unwrap_or_default()
+    } else {
+        ctx.reverse_path
+            .rsplit_once('@')
+            .map(|(_, d)| d.to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    if !spf_domain.is_empty() {
+        let spf = evaluate_spf(resolver, peer_ip, &spf_domain).await;
+        if ctx.reverse_path.is_empty() {
+            parts.push(format!("spf={} smtp.helo={spf_domain}", spf.as_str()));
+        } else {
+            parts.push(format!(
+                "spf={} smtp.mailfrom={}",
+                spf.as_str(),
+                ctx.reverse_path
+            ));
+        }
+    }
+
+    // DKIM: pass if any signature passes, else fail/none.
+    let dkim_results = verify_dkim_all(resolver, body).await;
+    if dkim_results.is_empty() {
+        parts.push("dkim=none".to_string());
+    } else if let Some(DkimResult::Pass { domain, selector }) = dkim_results
+        .iter()
+        .find(|r| matches!(r, DkimResult::Pass { .. }))
+    {
+        parts.push(format!("dkim=pass header.d={domain} header.s={selector}"));
+    } else if dkim_results
+        .iter()
+        .any(|r| matches!(r, DkimResult::TempError))
+    {
+        parts.push("dkim=temperror".to_string());
+    } else {
+        parts.push("dkim=fail".to_string());
+    }
+
+    parts.join("; ")
 }
 
 /// Prepend filter-supplied headers, dropping anything that could inject

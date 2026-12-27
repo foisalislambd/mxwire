@@ -15,6 +15,9 @@ pub enum DeliveryOutcome {
     Delivered,
     TransientFailure(String),
     PermanentFailure(String),
+    /// Park in the queue as Held (transport `hold:` policy): no retry,
+    /// no bounce, until an operator releases it.
+    Held(String),
 }
 
 /// Pluggable outbound/local delivery handler invoked by `QueueScheduler`.
@@ -166,6 +169,12 @@ impl<S: QueueStore + 'static, H: DeliveryHandler> QueueScheduler<S, H> {
                         // delivered mail forever.
                         if let Err(e) = store.delete(id).await {
                             warn!(queue_id = %id, error = %e, "failed to remove delivered message from queue");
+                        }
+                    }
+                    DeliveryOutcome::Held(reason) => {
+                        warn!(queue_id = %id, %reason, "message held by delivery policy");
+                        if let Err(e) = store.mark_held(id, Some(reason)).await {
+                            warn!(queue_id = %id, error = %e, "failed to mark message held");
                         }
                     }
                     DeliveryOutcome::PermanentFailure(reason) => {
